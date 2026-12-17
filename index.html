@@ -90,6 +90,42 @@
   </div>
 
   <!-- Nhật ký gỡ lỗi -->
+  <!-- Cài đặt nhận dạng giọng nói bằng AI -->
+  <div id="aiSetup" class="overlay" hidden>
+    <div class="overlay-box">
+      <div class="overlay-head">
+        <strong>🤖 Cài đặt nhận dạng giọng nói bằng AI</strong>
+        <button class="overlay-close" onclick="closeAiSetup()">✕</button>
+      </div>
+      <div class="ai-form">
+        <label>Nhà cung cấp khóa
+          <select id="aiProvider" onchange="onAiProviderChange()">
+            <option value="shopaikey">ShopAIKey (khóa sk-...)</option>
+            <option value="google">Google trực tiếp (AI Studio)</option>
+            <option value="custom">Khác (tự nhập địa chỉ)</option>
+          </select>
+        </label>
+        <label>Địa chỉ máy chủ
+          <input id="aiBase" type="text" spellcheck="false" placeholder="https://api.shopaikey.com" />
+        </label>
+        <label>Model
+          <input id="aiModel" type="text" spellcheck="false" placeholder="gemini-2.5-flash" />
+        </label>
+        <label>Khóa API
+          <input id="aiKey" type="text" spellcheck="false" autocomplete="off" placeholder="sk-... hoặc AIza..." />
+        </label>
+        <p class="ai-note">Khóa chỉ nằm trong máy này. App gửi đoạn ghi âm thẳng tới máy chủ trên, không qua đâu khác.</p>
+        <p id="aiTestResult" class="ai-test"></p>
+      </div>
+      <div class="overlay-actions">
+        <button class="btn btn-outline" onclick="testAiKey()">🔎 Gọi thử</button>
+        <button class="btn btn-success" onclick="saveAiSetup()">💾 Lưu</button>
+        <button class="btn btn-danger-outline" onclick="clearAiKey()">Xóa khóa</button>
+        <button class="btn btn-outline" onclick="closeAiSetup()">Đóng</button>
+      </div>
+    </div>
+  </div>
+
   <div id="debugPanel" class="overlay" hidden>
     <div class="overlay-box">
       <div class="overlay-head">

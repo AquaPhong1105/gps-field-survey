@@ -386,3 +386,14 @@ tr.row-selected td {
   border: 1px solid var(--border);
   background: #fff;
 }
+
+/* Bảng cài đặt AI */
+.ai-form { display: flex; flex-direction: column; gap: 10px; padding: 4px 2px 2px; }
+.ai-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; color: #334155; }
+.ai-form input, .ai-form select {
+  padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px;
+  font-size: 15px; font-family: inherit; font-weight: 400; background: #fff;
+}
+.ai-form input:focus, .ai-form select:focus { outline: 2px solid #2563eb; border-color: #2563eb; }
+.ai-note { margin: 0; font-size: 12px; color: #64748b; line-height: 1.45; }
+.ai-test { margin: 0; font-size: 13px; font-weight: 600; color: #0f172a; word-break: break-word; }

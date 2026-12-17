@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -1279,37 +1279,136 @@ document.getElementById('btnVoiceInput').addEventListener('click', async () => {
  *  - Ghi âm -> chuyển sang WAV 16kHz -> gửi kèm danh sách cột thật
  *    -> AI trả về JSON {nguyen_van, lenh:{cot, dong, gia_tri}}.
  * ============================================================================ */
+const AI_CFG_STORE = 'gps_ai_cfg';
 const AI_KEY_STORE = 'gps_ai_key';
-const AI_MODEL = 'gemini-2.5-flash';
+const AI_PROVIDERS = {
+  shopaikey: { label: 'ShopAIKey (khóa sk-...)', base: 'https://api.shopaikey.com', model: 'gemini-2.5-flash' },
+  google: { label: 'Google trực tiếp (AI Studio)', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
+  custom: { label: 'Khác (tự nhập địa chỉ)', base: '', model: 'gemini-2.5-flash' }
+};
 let aiRecorder = null;
 let aiChunks = [];
 let aiStream = null;
 let aiBusy = false;
 
-function getAiKey() {
-  try { return localStorage.getItem(AI_KEY_STORE) || ''; } catch (e) { return ''; }
+function getAiCfg() {
+  let cfg = null;
+  try { cfg = JSON.parse(localStorage.getItem(AI_CFG_STORE) || 'null'); } catch (e) { cfg = null; }
+  if (!cfg || typeof cfg !== 'object') cfg = {};
+  // Tương thích bản v8 cũ: chỉ lưu mỗi khóa Google
+  if (!cfg.key) {
+    try {
+      const old = localStorage.getItem(AI_KEY_STORE);
+      if (old) { cfg = { provider: 'google', base: AI_PROVIDERS.google.base, model: AI_PROVIDERS.google.model, key: old }; }
+    } catch (e) { /* bỏ qua */ }
+  }
+  const prov = AI_PROVIDERS[cfg.provider] ? cfg.provider : 'shopaikey';
+  return {
+    provider: prov,
+    base: String(cfg.base || AI_PROVIDERS[prov].base || '').replace(/\/+$/, ''),
+    model: String(cfg.model || AI_PROVIDERS[prov].model),
+    key: String(cfg.key || '')
+  };
+}
+
+function saveAiCfg(cfg) {
+  try {
+    localStorage.setItem(AI_CFG_STORE, JSON.stringify(cfg));
+    localStorage.removeItem(AI_KEY_STORE);
+  } catch (e) {
+    showToast('Trình duyệt không cho lưu cấu hình');
+    return false;
+  }
+  return true;
+}
+
+function getAiKey() { return getAiCfg().key; }
+
+/** Địa chỉ gọi Gemini, dùng chung cho Google lẫn các cổng trung gian kiểu ShopAIKey */
+function aiEndpoint(cfg) {
+  return `${cfg.base}/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent?key=${encodeURIComponent(cfg.key)}`;
 }
 
 function openAiSetup() {
-  const cur = getAiKey();
-  const msg =
-    'Dán khóa API Google Gemini để dùng nhận dạng giọng nói bằng AI.\n\n' +
-    'Lấy miễn phí tại: aistudio.google.com/apikey\n' +
-    'Khóa chỉ lưu trong máy này, không gửi đi đâu khác ngoài Google.\n' +
-    'Để trống rồi bấm OK là xóa khóa.';
-  const val = prompt(msg, cur);
-  if (val === null) return;
-  const key = val.trim();
-  try {
-    if (key) localStorage.setItem(AI_KEY_STORE, key);
-    else localStorage.removeItem(AI_KEY_STORE);
-  } catch (e) {
-    showToast('Trình duyệt không cho lưu khóa');
-    return;
+  const cfg = getAiCfg();
+  const box = document.getElementById('aiSetup');
+  if (!box) return;
+  document.getElementById('aiProvider').value = cfg.provider;
+  document.getElementById('aiBase').value = cfg.base;
+  document.getElementById('aiModel').value = cfg.model;
+  document.getElementById('aiKey').value = cfg.key;
+  document.getElementById('aiTestResult').textContent = '';
+  box.hidden = false;
+}
+
+function closeAiSetup() {
+  const box = document.getElementById('aiSetup');
+  if (box) box.hidden = true;
+}
+
+function onAiProviderChange() {
+  const p = document.getElementById('aiProvider').value;
+  const preset = AI_PROVIDERS[p];
+  if (!preset) return;
+  if (p !== 'custom') {
+    document.getElementById('aiBase').value = preset.base;
+    if (!document.getElementById('aiModel').value.trim()) document.getElementById('aiModel').value = preset.model;
   }
-  dlog('AI', key ? `Đã lưu khóa API (${key.length} ký tự)` : 'Đã xóa khóa API');
-  showToast(key ? 'Đã lưu khóa AI' : 'Đã xóa khóa AI');
+}
+
+function readAiForm() {
+  return {
+    provider: document.getElementById('aiProvider').value,
+    base: document.getElementById('aiBase').value.trim().replace(/\/+$/, ''),
+    model: document.getElementById('aiModel').value.trim() || 'gemini-2.5-flash',
+    key: document.getElementById('aiKey').value.trim()
+  };
+}
+
+function saveAiSetup() {
+  const cfg = readAiForm();
+  if (!cfg.base) return showToast('Thiếu địa chỉ máy chủ');
+  if (!saveAiCfg(cfg)) return;
+  dlog('AI', 'Đã lưu cấu hình AI', { provider: cfg.provider, base: cfg.base, model: cfg.model, keyLen: cfg.key.length });
+  showToast(cfg.key ? 'Đã lưu cấu hình AI' : 'Đã lưu, nhưng chưa có khóa');
   refreshAiButton();
+  closeAiSetup();
+}
+
+function clearAiKey() {
+  try { localStorage.removeItem(AI_CFG_STORE); localStorage.removeItem(AI_KEY_STORE); } catch (e) { /* bỏ qua */ }
+  dlog('AI', 'Đã xóa khóa AI');
+  showToast('Đã xóa khóa AI');
+  refreshAiButton();
+  closeAiSetup();
+}
+
+/** Gọi thử 1 câu chữ để biết khóa, model và đường mạng có thông không */
+async function testAiKey() {
+  const cfg = readAiForm();
+  const out = document.getElementById('aiTestResult');
+  if (!cfg.key) { out.textContent = '⚠️ Chưa dán khóa'; return; }
+  if (!cfg.base) { out.textContent = '⚠️ Chưa có địa chỉ máy chủ'; return; }
+  out.textContent = '⏳ Đang gọi thử...';
+  try {
+    const res = await fetch(aiEndpoint(cfg), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contents: [{ parts: [{ text: 'Trả lời đúng hai chữ: OK NHE' }] }] })
+    });
+    const txt = await res.text();
+    dlog('AI', `Kiểm tra khóa: HTTP ${res.status}`, txt.slice(0, 300));
+    if (!res.ok) { out.textContent = `❌ Lỗi ${res.status}: ${txt.slice(0, 160)}`; return; }
+    let reply = '';
+    try {
+      const j = JSON.parse(txt);
+      reply = j.candidates[0].content.parts[0].text.trim();
+    } catch (e) { reply = txt.slice(0, 80); }
+    out.textContent = `✅ Khóa chạy được. AI trả lời: "${reply}"`;
+  } catch (e) {
+    dlog('AI', `Kiểm tra khóa lỗi: ${e.message}`);
+    out.textContent = `❌ Không gọi được: ${e.message} (có thể do chặn CORS hoặc mất mạng)`;
+  }
 }
 
 function refreshAiButton() {
@@ -1393,7 +1492,7 @@ async function blobToWav16k(blob) {
 }
 
 async function askAiToTranscribe(base64) {
-  const key = getAiKey();
+  const cfg = getAiCfg();
   const { names, firstDataRow, lastRow } = currentHeaderList();
   const prompt =
     'Bạn là bộ nhận lệnh của một app nhập liệu khảo sát ngoài trời bằng tiếng Việt. ' +
@@ -1409,12 +1508,12 @@ async function askAiToTranscribe(base64) {
     '- Không thêm lời giải thích nào ngoài JSON.';
 
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${AI_MODEL}:generateContent?key=${encodeURIComponent(key)}`,
+    aiEndpoint(cfg),
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'audio/wav', data: base64 } }] }],
+        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'audio/wav', data: base64 } }] }],
         generationConfig: { temperature: 0, responseMimeType: 'application/json' }
       })
     }
