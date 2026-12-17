@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v7';
+const APP_VERSION = 'v8';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -928,12 +928,36 @@ function parseViNumber(tokens) {
   return null;
 }
 
-/** Tìm cột theo tên đọc được, bỏ qua dấu và chữ hoa thường */
+/** Khoảng cách Levenshtein để chấp nhận tên cột nghe hơi sai */
+function editDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+/** Tìm cột theo tên đọc được: bỏ dấu, chấp nhận nghe thiếu hoặc sai vài chữ */
 function findColumnByName(ws, headerRow, name) {
   const target = normVi(name);
   if (!target) return -1;
   const range = XLSX.utils.decode_range(ws['!ref']);
   let partial = -1;
+  let fuzzy = -1;
+  let fuzzyBest = Infinity;
+
   for (let c = range.s.c; c <= range.e.c; c++) {
     const cell = ws[XLSX.utils.encode_cell({ r: headerRow, c })];
     if (!cell || cell.v == null) continue;
@@ -941,8 +965,15 @@ function findColumnByName(ws, headerRow, name) {
     if (!h) continue;
     if (h === target) return c;
     if (partial === -1 && (h.startsWith(target) || target.startsWith(h) || h.includes(target))) partial = c;
+
+    const d = editDistance(h, target);
+    const limit = Math.max(1, Math.floor(Math.max(h.length, target.length) * 0.34));
+    if (d <= limit && d < fuzzyBest) {
+      fuzzyBest = d;
+      fuzzy = c;
+    }
   }
-  return partial;
+  return partial !== -1 ? partial : fuzzy;
 }
 
 const VOICE_VERBS = ['sua', 'dien', 'nhap', 'ghi', 'dat', 'doi'];
@@ -1045,6 +1076,17 @@ async function applyVoiceSetCommand(cmd) {
   showToast(`🎙️ ${colHeader} dòng ${cmd.row}: "${finalVal}"`);
 }
 
+/** Tên cột này có thật trong sheet đang mở không? */
+function voiceColumnExists(colName) {
+  try {
+    const ws = workbook.Sheets[activeSheetName];
+    const { headerRow } = ensureLatLongColumns(ws);
+    return findColumnByName(ws, headerRow, colName) !== -1;
+  } catch (e) {
+    return false;
+  }
+}
+
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognition = null;
 let isListening = false;
@@ -1053,6 +1095,7 @@ if (SpeechRecognition) {
   recognition = new SpeechRecognition();
   recognition.lang = 'vi-VN';
   recognition.interimResults = false;
+  recognition.maxAlternatives = 5;
 
   recognition.onstart = () => {
     isListening = true;
@@ -1063,32 +1106,53 @@ if (SpeechRecognition) {
   };
 
   recognition.onresult = async (event) => {
-    const spoken = event.results[0][0].transcript.trim().replace(/\.$/, '');
-    const lower = spoken.toLowerCase();
-    dlog('GIONG-NOI', `Nghe được: "${spoken}"`);
+    const res = event.results[0];
+    const alts = [];
+    for (let i = 0; i < res.length; i++) {
+      const t = String(res[i].transcript || '').trim().replace(/\.$/, '');
+      if (t && !alts.includes(t)) alts.push(t);
+    }
+    if (!alts.length) return;
+    dlog('GIONG-NOI', `Nghe duoc ${alts.length} phuong an`, alts);
 
     // 1. Ra lệnh thêm cột mới bằng giọng nói: "Thêm cột ..."
-    if (lower.startsWith('thêm cột ')) {
-      const newCol = spoken.slice(9).trim();
-      if (newCol) {
-        await addNewColumnToSheet(newCol.charAt(0).toUpperCase() + newCol.slice(1));
+    for (const alt of alts) {
+      if (alt.toLowerCase().startsWith('thêm cột ')) {
+        const newCol = alt.slice(9).trim();
+        if (newCol) {
+          await addNewColumnToSheet(newCol.charAt(0).toUpperCase() + newCol.slice(1));
+          return;
+        }
       }
-      return;
     }
 
-    // 2. Câu ra lệnh: "sửa <tên cột> dòng <số> là <nội dung>"
-    const cmd = parseVoiceCommand(spoken);
-    dlog('GIONG-NOI', 'Phân tích lệnh', cmd);
-    if (cmd && cmd.type === 'set') {
-      await applyVoiceSetCommand(cmd);
+    // 2. Câu ra lệnh: duyệt mọi phương án, ưu tiên phương án khớp được cột có thật
+    let best = null;
+    let anySet = null;
+    let unclear = null;
+    for (const alt of alts) {
+      const cmd = parseVoiceCommand(alt);
+      if (cmd && cmd.type === 'set') {
+        if (!anySet) anySet = { alt, cmd };
+        if (voiceColumnExists(cmd.colName)) { best = { alt, cmd }; break; }
+      } else if (cmd && cmd.type === 'unclear' && !unclear) {
+        unclear = { alt, cmd };
+      }
+    }
+    const chosen = best || anySet;
+    if (chosen) {
+      dlog('GIONG-NOI', best ? `Chon phuong an khop cot: "${chosen.alt}"` : `Khong phuong an nao khop cot, dung: "${chosen.alt}"`, chosen.cmd);
+      await applyVoiceSetCommand(chosen.cmd);
       return;
     }
-    if (cmd && cmd.type === 'unclear') {
-      showToast(`Chưa hiểu (${cmd.reason}). Mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
+    if (unclear) {
+      dlog('GIONG-NOI', 'Chua hieu lenh', unclear);
+      showToast(`Chưa hiểu (${unclear.cmd.reason}). Mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
       return;
     }
 
     // 3. Không phải câu lệnh: điền thẳng vào ô đang chọn
+    const spoken = alts[0];
     if (activeCellInfo) {
       const { r, c, el, colHeader } = activeCellInfo;
       const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
@@ -1157,6 +1221,26 @@ function showMicHelp() {
 /** Xin quyền micro rõ ràng trước, để Android hiện hộp thoại thay vì chặn thẳng */
 async function ensureMicPermission() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return true;
+
+  // Đã được cấp quyền từ trước thì đi thẳng, không hỏi lại
+  try {
+    if (navigator.permissions && navigator.permissions.query) {
+      const st = await navigator.permissions.query({ name: 'microphone' });
+      dlog('MIC', `Trạng thái quyền: ${st.state}`);
+      if (st.state === 'granted') {
+        micDenied = false;
+        return true;
+      }
+      if (st.state === 'denied') {
+        micDenied = true;
+        showMicHelp();
+        return false;
+      }
+    }
+  } catch (e) {
+    dlog('MIC', 'Trình duyệt không đọc được trạng thái quyền, xin trực tiếp');
+  }
+
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     stream.getTracks().forEach((t) => t.stop());
@@ -1187,6 +1271,289 @@ document.getElementById('btnVoiceInput').addEventListener('click', async () => {
   }
 });
 
+
+/** ============================================================================
+ * 7b. NHẬN DẠNG GIỌNG NÓI BẰNG AI (Gemini) - chính xác hơn mic của trình duyệt
+ *  - Khóa API do người dùng tự dán, chỉ nằm trong máy họ (localStorage),
+ *    KHÔNG nằm trong mã nguồn công khai.
+ *  - Ghi âm -> chuyển sang WAV 16kHz -> gửi kèm danh sách cột thật
+ *    -> AI trả về JSON {nguyen_van, lenh:{cot, dong, gia_tri}}.
+ * ============================================================================ */
+const AI_KEY_STORE = 'gps_ai_key';
+const AI_MODEL = 'gemini-2.5-flash';
+let aiRecorder = null;
+let aiChunks = [];
+let aiStream = null;
+let aiBusy = false;
+
+function getAiKey() {
+  try { return localStorage.getItem(AI_KEY_STORE) || ''; } catch (e) { return ''; }
+}
+
+function openAiSetup() {
+  const cur = getAiKey();
+  const msg =
+    'Dán khóa API Google Gemini để dùng nhận dạng giọng nói bằng AI.\n\n' +
+    'Lấy miễn phí tại: aistudio.google.com/apikey\n' +
+    'Khóa chỉ lưu trong máy này, không gửi đi đâu khác ngoài Google.\n' +
+    'Để trống rồi bấm OK là xóa khóa.';
+  const val = prompt(msg, cur);
+  if (val === null) return;
+  const key = val.trim();
+  try {
+    if (key) localStorage.setItem(AI_KEY_STORE, key);
+    else localStorage.removeItem(AI_KEY_STORE);
+  } catch (e) {
+    showToast('Trình duyệt không cho lưu khóa');
+    return;
+  }
+  dlog('AI', key ? `Đã lưu khóa API (${key.length} ký tự)` : 'Đã xóa khóa API');
+  showToast(key ? 'Đã lưu khóa AI' : 'Đã xóa khóa AI');
+  refreshAiButton();
+}
+
+function refreshAiButton() {
+  const btn = document.getElementById('btnAiVoice');
+  if (!btn) return;
+  if (aiBusy) return;
+  const offline = !navigator.onLine;
+  const hasKey = !!getAiKey();
+  btn.disabled = offline;
+  btn.style.opacity = offline ? '0.45' : '1';
+  btn.textContent = aiRecorder ? '🛑 Dừng (AI)' : (hasKey ? '🤖 Nói AI' : '🔑 Bật AI');
+  btn.title = offline
+    ? 'Mất mạng: nhận dạng bằng AI cần Internet'
+    : (hasKey ? 'Nói bằng AI (chính xác hơn, biết tên cột trong bảng)' : 'Dán khóa Gemini để bật nhận dạng bằng AI');
+}
+
+window.addEventListener('online', refreshAiButton);
+window.addEventListener('offline', refreshAiButton);
+
+/** Lấy danh sách tên cột thật của sheet đang mở, để mách cho AI */
+function currentHeaderList() {
+  try {
+    const ws = workbook.Sheets[activeSheetName];
+    const { headerRow } = ensureLatLongColumns(ws);
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const names = [];
+    for (let k = range.s.c; k <= range.e.c; k++) {
+      const hc = ws[XLSX.utils.encode_cell({ r: headerRow, c: k })];
+      if (hc && hc.v != null && String(hc.v).trim()) names.push(String(hc.v).trim());
+    }
+    return { names, firstDataRow: headerRow + 2, lastRow: range.e.r + 1 };
+  } catch (e) {
+    return { names: [], firstDataRow: 2, lastRow: 2 };
+  }
+}
+
+/** Blob ghi âm -> WAV 16kHz mono (định dạng nào Gemini cũng đọc được) */
+async function blobToWav16k(blob) {
+  const buf = await blob.arrayBuffer();
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx();
+  const decoded = await ctx.decodeAudioData(buf);
+  const srcRate = decoded.sampleRate;
+  const chans = [];
+  for (let c = 0; c < decoded.numberOfChannels; c++) chans.push(decoded.getChannelData(c));
+  const mono = new Float32Array(decoded.length);
+  for (let i = 0; i < decoded.length; i++) {
+    let sum = 0;
+    for (let c = 0; c < chans.length; c++) sum += chans[c][i];
+    mono[i] = sum / chans.length;
+  }
+  ctx.close();
+
+  const outRate = 16000;
+  const ratio = srcRate / outRate;
+  const outLen = Math.floor(mono.length / ratio);
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(i0 + 1, mono.length - 1);
+    const v = mono[i0] + (mono[i1] - mono[i0]) * (pos - i0);
+    pcm[i] = Math.max(-1, Math.min(1, v)) * 0x7fff;
+  }
+
+  const bytes = new Uint8Array(44 + pcm.length * 2);
+  const dv = new DataView(bytes.buffer);
+  const wstr = (off, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i)); };
+  wstr(0, 'RIFF'); dv.setUint32(4, 36 + pcm.length * 2, true); wstr(8, 'WAVE');
+  wstr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, outRate, true); dv.setUint32(28, outRate * 2, true);
+  dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  wstr(36, 'data'); dv.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) dv.setInt16(44 + i * 2, pcm[i], true);
+
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return { base64: btoa(bin), seconds: outLen / outRate };
+}
+
+async function askAiToTranscribe(base64) {
+  const key = getAiKey();
+  const { names, firstDataRow, lastRow } = currentHeaderList();
+  const prompt =
+    'Bạn là bộ nhận lệnh của một app nhập liệu khảo sát ngoài trời bằng tiếng Việt. ' +
+    'Hãy nghe đoạn ghi âm và trả về DUY NHẤT một JSON.\n' +
+    'Các cột có thật trong bảng: ' + JSON.stringify(names) + '\n' +
+    'Bảng có dữ liệu từ dòng ' + firstDataRow + ' đến dòng ' + lastRow + '.\n' +
+    'Quy tắc:\n' +
+    '- "nguyen_van": chép đúng lời nói, có dấu tiếng Việt.\n' +
+    '- Nếu người nói ra lệnh sửa ô (ví dụ "sửa địa chỉ lắp đặt dòng 3 là 119 Hào Khê", "dòng 5 ghi chú là cột gãy"), ' +
+    'trả về "lenh": {"cot": <tên cột chép y hệt một phần tử trong danh sách trên>, "dong": <số nguyên>, "gia_tri": <nội dung cần điền>}.\n' +
+    '- Nếu chỉ đọc nội dung, không ra lệnh, thì "lenh": null.\n' +
+    '- Tên riêng, địa danh Việt Nam viết hoa đúng chính tả. Số nhà, số liệu viết bằng chữ số.\n' +
+    '- Không thêm lời giải thích nào ngoài JSON.';
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${AI_MODEL}:generateContent?key=${encodeURIComponent(key)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'audio/wav', data: base64 } }] }],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+      })
+    }
+  );
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`AI trả lỗi ${res.status}: ${txt.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const raw = data && data.candidates && data.candidates[0] && data.candidates[0].content
+    && data.candidates[0].content.parts && data.candidates[0].content.parts[0]
+    ? data.candidates[0].content.parts[0].text : '';
+  dlog('AI', 'AI trả về', raw);
+  const cleaned = String(raw).replace(/^```(json)?/i, '').replace(/```$/, '').trim();
+  return JSON.parse(cleaned);
+}
+
+async function applyAiResult(out) {
+  const spoken = String((out && out.nguyen_van) || '').trim();
+  const lenh = out && out.lenh;
+
+  if (lenh && lenh.cot && lenh.dong) {
+    const cmd = {
+      type: 'set',
+      colName: String(lenh.cot).trim(),
+      row: parseInt(lenh.dong, 10),
+      value: String(lenh.gia_tri == null ? '' : lenh.gia_tri).trim()
+    };
+    dlog('AI', 'AI hiểu thành lệnh', cmd);
+    if (cmd.row && cmd.value) {
+      await applyVoiceSetCommand(cmd);
+      return;
+    }
+  }
+
+  if (!spoken) {
+    showToast('AI không nghe được gì, nói lại gần mic hơn nhé');
+    return;
+  }
+  if (activeCellInfo) {
+    const { r, c, el, colHeader } = activeCellInfo;
+    const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
+    el.innerText = finalVal;
+    onCellEdit(el, r, c);
+    renderChipsForHeader(colHeader, finalVal);
+    showToast(`🤖 ${colHeader}: "${finalVal}"`);
+  } else {
+    showToast(`🤖 Nghe được: "${spoken}" (Hãy chạm 1 ô trên bảng trước khi nói)`);
+  }
+}
+
+async function stopAiRecording() {
+  if (!aiRecorder) return;
+  const rec = aiRecorder;
+  aiRecorder = null;
+  try { rec.stop(); } catch (e) { dlog('AI', `Không dừng được máy ghi: ${e.message}`); }
+}
+
+async function startAiRecording() {
+  const btn = document.getElementById('btnAiVoice');
+  if (!navigator.mediaDevices || !window.MediaRecorder) {
+    return alert('Trình duyệt này không ghi âm được, hãy dùng Chrome bản mới.');
+  }
+  const ok = await ensureMicPermission();
+  if (!ok) return;
+
+  try {
+    aiStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    dlog('AI', `Không mở được mic: ${e.name}`);
+    showMicHelp();
+    return;
+  }
+
+  let mime = '';
+  for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']) {
+    if (window.MediaRecorder.isTypeSupported && window.MediaRecorder.isTypeSupported(m)) { mime = m; break; }
+  }
+  aiChunks = [];
+  aiRecorder = mime ? new MediaRecorder(aiStream, { mimeType: mime }) : new MediaRecorder(aiStream);
+  dlog('AI', `Bắt đầu ghi âm (${mime || 'mặc định'})`);
+
+  aiRecorder.ondataavailable = (ev) => { if (ev.data && ev.data.size) aiChunks.push(ev.data); };
+
+  aiRecorder.onstop = async () => {
+    if (aiStream) { aiStream.getTracks().forEach((t) => t.stop()); aiStream = null; }
+    aiBusy = true;
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ AI đang nghe...'; }
+    try {
+      const blob = new Blob(aiChunks, { type: aiChunks[0] ? aiChunks[0].type : 'audio/webm' });
+      dlog('AI', `Ghi xong ${Math.round(blob.size / 1024)} KB`);
+      if (blob.size < 2000) throw new Error('Đoạn ghi âm quá ngắn');
+      const { base64, seconds } = await blobToWav16k(blob);
+      dlog('AI', `Đã nén thành WAV ${seconds.toFixed(1)} giây, gửi lên AI`);
+      const out = await askAiToTranscribe(base64);
+      await applyAiResult(out);
+    } catch (e) {
+      dlog('AI', `Lỗi: ${e.message}`);
+      showToast(`AI lỗi: ${e.message}`);
+    } finally {
+      aiBusy = false;
+      if (btn) btn.disabled = false;
+      refreshAiButton();
+    }
+  };
+
+  aiRecorder.start();
+  if (btn) {
+    btn.textContent = '🛑 Dừng (AI)';
+    btn.style.background = '#dc2626';
+    btn.style.color = '#fff';
+  }
+  // Tự dừng sau 20 giây phòng khi quên bấm
+  setTimeout(() => { if (aiRecorder) stopAiRecording(); }, 20000);
+}
+
+const btnAiVoiceEl = document.getElementById('btnAiVoice');
+if (btnAiVoiceEl) {
+  btnAiVoiceEl.addEventListener('click', async () => {
+    if (aiBusy) return;
+    if (!navigator.onLine) return showToast('Mất mạng: nhận dạng bằng AI cần Internet.');
+    if (!getAiKey()) return openAiSetup();
+    if (aiRecorder) {
+      await stopAiRecording();
+      btnAiVoiceEl.style.background = '';
+      btnAiVoiceEl.style.color = '';
+      return;
+    }
+    await startAiRecording();
+  });
+  // Giữ lâu để đổi hoặc xóa khóa API
+  let aiHoldTimer = null;
+  const holdStart = () => { aiHoldTimer = setTimeout(() => { aiHoldTimer = null; openAiSetup(); }, 700); };
+  const holdEnd = () => { if (aiHoldTimer) { clearTimeout(aiHoldTimer); aiHoldTimer = null; } };
+  btnAiVoiceEl.addEventListener('touchstart', holdStart, { passive: true });
+  btnAiVoiceEl.addEventListener('touchend', holdEnd);
+  btnAiVoiceEl.addEventListener('contextmenu', (ev) => { ev.preventDefault(); openAiSetup(); });
+  refreshAiButton();
+}
 /** ============================================================================
  * 8. XUẤT EXCEL (.XLSX) NGUYÊN BẢN & TẢI ẢNH ĐÓNG DẤU (.ZIP)
  * ============================================================================ */
