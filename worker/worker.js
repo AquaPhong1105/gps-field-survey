@@ -17,7 +17,7 @@
  */
 
 const DEFAULT_UPSTREAM = 'https://api.shopaikey.com';
-const DEFAULT_MODELS = 'gemini-2.5-flash,gemini-3-flash-preview';
+const DEFAULT_MODELS = 'gemini-3-flash-preview,gemini-2.5-flash';
 const MAX_BODY_BYTES = 8 * 1024 * 1024; // ~8 MB, đủ cho 20 giây ghi âm WAV 16kHz
 
 function corsHeaders(env, request) {

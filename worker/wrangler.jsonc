@@ -6,7 +6,7 @@
   "observability": { "enabled": true },
   "vars": {
     "UPSTREAM_BASE": "https://api.shopaikey.com",
-    "ALLOWED_MODELS": "gemini-2.5-flash,gemini-3-flash-preview",
+    "ALLOWED_MODELS": "gemini-3-flash-preview,gemini-2.5-flash",
     // Để trống là cho mọi nơi gọi. Muốn siết thì điền, cách nhau dấu phẩy.
     "ALLOWED_ORIGIN": ""
   }

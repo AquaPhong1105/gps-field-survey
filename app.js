@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v10';
+const APP_VERSION = 'v11';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -1283,13 +1283,13 @@ const AI_CFG_STORE = 'gps_ai_cfg';
 const AI_KEY_STORE = 'gps_ai_key';
 const AI_PROVIDERS = {
   worker: {
-    label: 'Cổng riêng Cloudflare', base: '', model: 'gemini-2.5-flash',
+    label: 'Cổng riêng Cloudflare', base: '', model: 'gemini-3-flash-preview',
     keyLabel: 'Mật khẩu chung', keyHint: 'mật khẩu do người quản lý phát',
     note: 'Khóa API thật nằm trong cổng Cloudflare, không nằm trong máy này. Mỗi người chỉ cần mật khẩu chung.'
   },
-  shopaikey: { label: 'ShopAIKey (khóa sk-...)', base: 'https://api.shopaikey.com', model: 'gemini-2.5-flash' },
-  google: { label: 'Google trực tiếp (AI Studio)', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
-  custom: { label: 'Khác (tự nhập địa chỉ)', base: '', model: 'gemini-2.5-flash' }
+  shopaikey: { label: 'ShopAIKey (khóa sk-...)', base: 'https://api.shopaikey.com', model: 'gemini-3-flash-preview' },
+  google: { label: 'Google trực tiếp (AI Studio)', base: 'https://generativelanguage.googleapis.com', model: 'gemini-3-flash-preview' },
+  custom: { label: 'Khác (tự nhập địa chỉ)', base: '', model: 'gemini-3-flash-preview' }
 };
 let aiRecorder = null;
 let aiChunks = [];
@@ -1387,7 +1387,7 @@ function readAiForm() {
   return {
     provider: document.getElementById('aiProvider').value,
     base: document.getElementById('aiBase').value.trim().replace(/\/+$/, ''),
-    model: document.getElementById('aiModel').value.trim() || 'gemini-2.5-flash',
+    model: document.getElementById('aiModel').value.trim() || 'gemini-3-flash-preview',
     key: document.getElementById('aiKey').value.trim()
   };
 }

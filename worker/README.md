@@ -45,7 +45,7 @@ Mở app khảo sát, bấm **🔑 Bật AI**:
 
 - Nhà cung cấp: **Cổng riêng Cloudflare**
 - Địa chỉ máy chủ: địa chỉ `workers.dev` vừa có
-- Model: `gemini-2.5-flash`
+- Model: `gemini-3-flash-preview`
 - Mật khẩu chung: giá trị `APP_PASS`
 - Bấm **🔎 Gọi thử**, thấy ✅ là xong, bấm **💾 Lưu**.
 
