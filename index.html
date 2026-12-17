@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#1565c0" />
+  <title>Khảo Sát Thực Địa GPS - Excel</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./style.css" />
+  <script src="./libs/xlsx.bundle.js"></script>
+  <script src="./libs/jszip.min.js"></script>
+</head>
+<body>
+
+  <!-- Thanh trạng thái GPS & Tên file đang mở -->
+  <header class="top-bar">
+    <div id="gpsBanner" class="gps-pill searching">
+      <span id="gpsText">Đang dò vệ tinh GPS...</span>
+    </div>
+    <div id="fileBadge" class="stats-badge">Mẫu Biểu 6</div>
+  </header>
+
+  <!-- Thanh tác vụ chính -->
+  <section class="action-bar">
+    <input type="file" id="cameraInput" accept="image/*" capture="environment" hidden />
+    <input type="file" id="excelInput" accept=".xlsx,.xls" hidden />
+
+    <button id="btnCaptureNew" class="btn btn-primary btn-capture">
+      📸 Chụp thêm dòng mới
+    </button>
+    <button id="btnCaptureSelected" class="btn btn-warning" disabled title="Chạm vào 1 dòng trên bảng để chụp gắn vào dòng đó">
+      📷 Gắn dòng chọn
+    </button>
+    <button id="btnImportExcel" class="btn btn-outline">
+      📂 Nạp Excel
+    </button>
+  </section>
+
+  <!-- Thanh chọn nhanh & Nhập giọng nói -->
+  <section id="chipBar" class="chip-bar">
+    <div class="chip-header">
+      <span>Ô đang chọn: <strong id="activeCellLabel">Chưa chọn ô</strong></span>
+      <div style="display:flex; gap:6px;">
+        <button id="btnAddCol" class="btn-chip-add">+ Thêm cột</button>
+        <button id="btnVoiceInput" class="btn-chip-add btn-voice">🎙️ Nói</button>
+        <button id="btnAddChip" class="btn-chip-add" disabled>+ Nút nhanh</button>
+      </div>
+    </div>
+    <div id="chipList" class="chip-list">
+      <span class="chip-hint">Chạm vào 1 ô bất kỳ trên bảng để nhập chữ, chọn nhanh hoặc bấm 🎙️ Nói</span>
+    </div>
+  </section>
+
+  <!-- Lưới bảng Excel nguyên bản -->
+  <main class="table-container">
+    <table id="excelGrid" class="excel-grid">
+      <thead id="gridHead"></thead>
+      <tbody id="gridBody"></tbody>
+    </table>
+  </main>
+
+  <!-- Thanh chuyển Sheet (chỉ hiện các sheet đang mở giống Excel/WPS) -->
+  <nav id="sheetTabsBar" class="sheet-tabs-bar"></nav>
+
+  <!-- Thanh xuất dữ liệu -->
+  <footer class="bottom-bar">
+    <button id="btnExportExcel" class="btn btn-success">📊 Xuất Excel (.xlsx)</button>
+    <button id="btnExportZip" class="btn btn-dark">🗜️ Tải ảnh (.zip)</button>
+    <button id="btnResetSession" class="btn btn-danger-outline" title="Làm mới về mẫu mặc định">🗑️</button>
+  </footer>
+
+  <canvas id="stampCanvas" hidden></canvas>
+  <div id="toast" class="toast"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,940 @@
+/** ============================================================================
+ * 1. ĐĂNG KÝ SERVICE WORKER OFFLINE
+ * ============================================================================ */
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
+
+// Xin quyền lưu bền để trình duyệt không tự dọn dữ liệu khảo sát khi máy thiếu bộ nhớ
+if (navigator.storage && navigator.storage.persist) {
+  navigator.storage.persisted().then((already) => {
+    if (!already) navigator.storage.persist().catch(() => {});
+  }).catch(() => {});
+}
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.remove('show'), 2700);
+}
+
+/** ============================================================================
+ * 2. INDEXED-DB LƯU WORKBOOK GỐC & ẢNH CHỤP OFFLINE
+ * ============================================================================ */
+const DB_NAME = 'ExcelGpsReplicaDB';
+const DB_VER = 1;
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains('state')) db.createObjectStore('state', { keyPath: 'key' });
+      if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function dbGet(store, key) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+}
+
+async function dbGetAll(store) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => resolve([]);
+  });
+}
+
+async function dbPut(store, val) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).put(val);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function dbClearPhotos() {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction('photos', 'readwrite');
+    tx.objectStore('photos').clear();
+    tx.oncomplete = () => resolve();
+  });
+}
+
+/** ============================================================================
+ * 3. QUẢN LÝ WORKBOOK EXCEL NGUYÊN BẢN (LỌC SHEET ẨN, GỘP Ô, CỘT LAT/LONG)
+ * ============================================================================ */
+let workbook = null;
+let activeSheetName = '';
+let fileName = 'Mau_Bieu_6.xlsx';
+let selectedRowIdx = null;
+let activeCellInfo = null; // { r, c, el, colHeader }
+let photoKeys = new Set();
+
+// Lọc chỉ lấy các sheet đang hiển thị (Hidden === 0), bỏ qua sheet ẩn của phần mềm dự toán
+function getVisibleSheetNames(wb) {
+  const meta = (wb.Workbook && wb.Workbook.Sheets) || [];
+  const visible = wb.SheetNames.filter((name, idx) => {
+    const m = meta[idx];
+    return !m || !m.Hidden || m.Hidden === 0;
+  });
+  return visible.length ? visible : wb.SheetNames;
+}
+
+let quickPresets = JSON.parse(localStorage.getItem('excel_quick_presets') || 'null') || {
+  'Vị trí lắp đặt': ['Cột điện', 'Cột mới', 'Tường nhà'],
+  'Số lượng loa': ['1', '2', '3', '4'],
+  'Cột loa (3m)': ['1', 'X'],
+  'Dây điện (m)': ['8', '10', '15', '20'],
+  'Dây loa (m)': ['10', '15', '20', '30'],
+  'Thay thế': ['HT', 'X'],
+  'BX mới': ['X', 'HT'],
+  'SIM': ['1', 'X']
+};
+
+function saveQuickPresets() {
+  localStorage.setItem('excel_quick_presets', JSON.stringify(quickPresets));
+}
+
+function createDefaultWorkbook() {
+  const wb = XLSX.utils.book_new();
+  const aoa = [
+    ['BIỂU 6 – DANH SÁCH VỊ TRÍ KHẢO SÁT THỰC ĐỊA'],
+    ['STT', 'Phường cũ', 'Địa chỉ lắp đặt', 'Lat', 'Long', 'Vị trí lắp đặt', 'Số lượng loa', 'Cột loa (3m)', 'Dây điện (m)', 'Dây loa (m)', 'Cây tiếp địa', 'Dây tiếp địa (m)', 'SIM', 'Thay thế', 'BX mới']
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  ws['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 14 } }];
+  XLSX.utils.book_append_sheet(wb, ws, 'Bieu_6');
+  return wb;
+}
+
+async function persistWorkbook() {
+  if (!workbook) return;
+  let buffer;
+  try {
+    buffer = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
+  } catch (err) {
+    workbook.SheetNames.forEach((name) => {
+      const s = workbook.Sheets[name];
+      Object.keys(s).forEach((k) => {
+        if (!k.startsWith('!') && s[k] && s[k].f) delete s[k].f;
+      });
+    });
+    buffer = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
+  }
+  await dbPut('state', { key: 'workbookData', buffer, activeSheetName, fileName });
+}
+
+function ensureLatLongColumns(ws) {
+  if (!ws['!ref']) {
+    ws['!ref'] = 'A1:B2';
+    ws['A1'] = { t: 's', v: 'Lat' };
+    ws['B1'] = { t: 's', v: 'Long' };
+  }
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  let latCol = -1;
+  let longCol = -1;
+  let headerRow = 0;
+
+  const scanRows = Math.min(12, range.e.r + 1);
+  for (let r = 0; r < scanRows; r++) {
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (!cell || cell.v == null) continue;
+      const val = String(cell.v).trim().toLowerCase();
+      if (val === 'lat' || val === 'vĩ độ' || val === 'latitude') {
+        latCol = c;
+        headerRow = r;
+      }
+      if (val === 'long' || val === 'lng' || val === 'kinh độ' || val === 'longitude') {
+        longCol = c;
+        headerRow = r;
+      }
+    }
+  }
+
+  if (latCol === -1 || longCol === -1) {
+    let bestRow = 0;
+    let maxFilled = -1;
+    for (let r = 0; r < Math.min(8, range.e.r + 1); r++) {
+      let filled = 0;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        const cell = ws[XLSX.utils.encode_cell({ r, c })];
+        if (cell && String(cell.v ?? '').trim() !== '') filled++;
+      }
+      if (filled > maxFilled) {
+        maxFilled = filled;
+        bestRow = r;
+      }
+    }
+    headerRow = bestRow;
+
+    if (latCol === -1) {
+      latCol = range.e.c + 1;
+      range.e.c = latCol;
+      ws[XLSX.utils.encode_cell({ r: headerRow, c: latCol })] = { t: 's', v: 'Lat' };
+    }
+    if (longCol === -1) {
+      longCol = range.e.c + 1;
+      range.e.c = longCol;
+      ws[XLSX.utils.encode_cell({ r: headerRow, c: longCol })] = { t: 's', v: 'Long' };
+    }
+    ws['!ref'] = XLSX.utils.encode_range(range);
+  }
+
+  return { latCol, longCol, headerRow };
+}
+
+/** Hai cột kiểm chứng chất lượng tọa độ: sai số (m) và giờ lấy tọa độ */
+const META_COLS = [
+  { key: 'accCol', title: 'Sai số (m)', aliases: ['sai số (m)', 'sai so (m)', 'sai số', 'accuracy'] },
+  { key: 'timeCol', title: 'Giờ lấy tọa độ', aliases: ['giờ lấy tọa độ', 'gio lay toa do', 'thời gian gps'] }
+];
+
+function ensureMetaColumns(ws, headerRow) {
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  const found = {};
+
+  for (let c = range.s.c; c <= range.e.c; c++) {
+    const cell = ws[XLSX.utils.encode_cell({ r: headerRow, c })];
+    if (!cell || cell.v == null) continue;
+    const val = String(cell.v).trim().toLowerCase();
+    META_COLS.forEach((m) => {
+      if (found[m.key] === undefined && m.aliases.includes(val)) found[m.key] = c;
+    });
+  }
+
+  let changed = false;
+  META_COLS.forEach((m) => {
+    if (found[m.key] === undefined) {
+      const c = range.e.c + 1;
+      range.e.c = c;
+      ws[XLSX.utils.encode_cell({ r: headerRow, c })] = { t: 's', v: m.title };
+      found[m.key] = c;
+      changed = true;
+    }
+  });
+  if (changed) ws['!ref'] = XLSX.utils.encode_range(range);
+
+  return found;
+}
+
+/** Ghi tọa độ kèm sai số và giờ lấy vào 1 dòng. Trả về true nếu có ghi tọa độ */
+function writeGpsToRow(ws, r, gps, headerRow) {
+  if (!gps || gps.lat === null) return false;
+  const { latCol, longCol } = ensureLatLongColumns(ws);
+  const { accCol, timeCol } = ensureMetaColumns(ws, headerRow);
+
+  ws[XLSX.utils.encode_cell({ r, c: latCol })] = { t: 'n', v: gps.lat, z: '0.000000', w: gps.lat.toFixed(6) };
+  ws[XLSX.utils.encode_cell({ r, c: longCol })] = { t: 'n', v: gps.long, z: '0.000000', w: gps.long.toFixed(6) };
+  if (gps.acc != null) ws[XLSX.utils.encode_cell({ r, c: accCol })] = { t: 'n', v: gps.acc };
+  ws[XLSX.utils.encode_cell({ r, c: timeCol })] = {
+    t: 's',
+    v: new Date(gps.at || Date.now()).toLocaleString('vi-VN')
+  };
+  return true;
+}
+
+/** ============================================================================
+ * 4. RENDER LƯỚI EXCEL NGUYÊN BẢN
+ * ============================================================================ */
+async function renderApp() {
+  const photos = await dbGetAll('photos');
+  photoKeys = new Set(photos.map((p) => p.id));
+
+  document.getElementById('fileBadge').textContent = fileName;
+  renderSheetTabs();
+
+  const ws = workbook.Sheets[activeSheetName];
+  const thead = document.getElementById('gridHead');
+  const tbody = document.getElementById('gridBody');
+
+  if (!ws || !ws['!ref']) {
+    thead.innerHTML = '';
+    tbody.innerHTML = '<tr><td style="padding:20px;color:#64748b;">Sheet này đang trống. Bấm "Chụp thêm dòng mới" để bắt đầu ghi dữ liệu.</td></tr>';
+    return;
+  }
+
+  const { latCol, longCol, headerRow } = ensureLatLongColumns(ws);
+  const range = XLSX.utils.decode_range(ws['!ref']);
+
+  const merges = ws['!merges'] || [];
+  const mergeMaster = new Map();
+  const mergeHidden = new Set();
+
+  merges.forEach((m) => {
+    const rowspan = m.e.r - m.s.r + 1;
+    const colspan = m.e.c - m.s.c + 1;
+    mergeMaster.set(`${m.s.r},${m.s.c}`, { rowspan, colspan });
+    for (let r = m.s.r; r <= m.e.r; r++) {
+      for (let c = m.s.c; c <= m.e.c; c++) {
+        if (r !== m.s.r || c !== m.s.c) {
+          mergeHidden.add(`${r},${c}`);
+        }
+      }
+    }
+  });
+
+  let headHtml = '<tr><th>Dòng</th>';
+  for (let c = 0; c <= range.e.c; c++) {
+    const colLetter = XLSX.utils.encode_col(c);
+    const isGps = c === latCol || c === longCol;
+    headHtml += `<th class="${isGps ? 'gps-col-head' : ''}">${colLetter}${isGps ? (c === latCol ? ' (Lat)' : ' (Long)') : ''}</th>`;
+  }
+  headHtml += '</tr>';
+  thead.innerHTML = headHtml;
+
+  let bodyHtml = '';
+  for (let r = 0; r <= range.e.r; r++) {
+    const photoKey = `${activeSheetName}::${r}`;
+    const hasPhoto = photoKeys.has(photoKey);
+    const isSelected = selectedRowIdx === r;
+
+    bodyHtml += `<tr data-r="${r}" class="${isSelected ? 'row-selected' : ''}">`;
+    bodyHtml += `<td class="row-num-cell" onclick="selectRow(${r})">
+      <div class="row-tools">
+        <span>${r + 1}</span>
+        ${hasPhoto ? '<span title="Dòng này đã có ảnh">🖼️</span>' : ''}
+        <button class="mini-icon-btn" title="Cập nhật GPS hiện tại cho dòng này" onclick="event.stopPropagation(); updateRowGps(${r})">📍</button>
+      </div>
+    </td>`;
+
+    for (let c = 0; c <= range.e.c; c++) {
+      const coordKey = `${r},${c}`;
+      if (mergeHidden.has(coordKey)) continue;
+
+      const span = mergeMaster.get(coordKey);
+      const spanAttrs = span
+        ? `${span.rowspan > 1 ? `rowspan="${span.rowspan}"` : ''} ${span.colspan > 1 ? `colspan="${span.colspan}"` : ''}`
+        : '';
+
+      const cellAddr = XLSX.utils.encode_cell({ r, c });
+      const cell = ws[cellAddr];
+      const displayVal = cell ? (cell.w !== undefined ? cell.w : (cell.v ?? '')) : '';
+
+      const isGpsDataCell = (c === latCol || c === longCol) && r > headerRow;
+      const isHeaderOrMerged = r <= headerRow || Boolean(span);
+
+      if (isGpsDataCell) {
+        bodyHtml += `<td ${spanAttrs} class="excel-cell is-locked">${escapeHtml(displayVal)}</td>`;
+      } else {
+        bodyHtml += `<td ${spanAttrs}>
+          <div
+            class="excel-cell ${isHeaderOrMerged ? 'is-bold' : ''} ${span ? 'is-merged' : ''}"
+            contenteditable="true"
+            data-r="${r}"
+            data-c="${c}"
+            onfocus="onCellFocus(this, ${r}, ${c}, ${headerRow})"
+            oninput="onCellEdit(this, ${r}, ${c})"
+          >${escapeHtml(displayVal)}</div>
+        </td>`;
+      }
+    }
+    bodyHtml += '</tr>';
+  }
+  tbody.innerHTML = bodyHtml;
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function renderSheetTabs() {
+  const bar = document.getElementById('sheetTabsBar');
+  const visibleSheets = getVisibleSheetNames(workbook);
+  bar.innerHTML = visibleSheets
+    .map(
+      (name) => `
+      <button class="sheet-tab ${name === activeSheetName ? 'active' : ''}" onclick="switchSheet('${name.replace(/'/g, "\\'")}')">
+        ${name}
+      </button>`
+    )
+    .join('');
+}
+
+async function switchSheet(name) {
+  activeSheetName = name;
+  selectedRowIdx = null;
+  activeCellInfo = null;
+  document.getElementById('btnCaptureSelected').disabled = true;
+  await persistWorkbook();
+  await renderApp();
+}
+
+function selectRow(r) {
+  selectedRowIdx = r;
+  const btn = document.getElementById('btnCaptureSelected');
+  btn.disabled = false;
+  btn.textContent = `📷 Gắn dòng #${r + 1}`;
+  document.querySelectorAll('#gridBody tr').forEach((tr) => {
+    tr.classList.toggle('row-selected', Number(tr.dataset.r) === r);
+  });
+}
+
+function getColumnHeaderName(ws, c, headerRow) {
+  const cell = ws[XLSX.utils.encode_cell({ r: headerRow, c })];
+  return cell && cell.v != null ? String(cell.v).trim() : `Cột ${XLSX.utils.encode_col(c)}`;
+}
+
+function onCellFocus(el, r, c, headerRow) {
+  selectRow(r);
+  const ws = workbook.Sheets[activeSheetName];
+  const colHeader = getColumnHeaderName(ws, c, headerRow);
+  activeCellInfo = { r, c, el, colHeader };
+
+  document.getElementById('activeCellLabel').textContent = `${colHeader} (Dòng ${r + 1})`;
+  document.getElementById('btnAddChip').disabled = false;
+  renderChipsForHeader(colHeader, el.innerText.trim());
+}
+
+let editTimer = null;
+function onCellEdit(el, r, c) {
+  const ws = workbook.Sheets[activeSheetName];
+  const addr = XLSX.utils.encode_cell({ r, c });
+  const raw = el.innerText;
+
+  const numVal = Number(raw.replace(',', '.'));
+  if (raw.trim() !== '' && !isNaN(numVal) && !/^0\d+/.test(raw.trim())) {
+    ws[addr] = { t: 'n', v: numVal };
+  } else {
+    ws[addr] = { t: 's', v: raw };
+  }
+
+  if (activeCellInfo) renderChipsForHeader(activeCellInfo.colHeader, raw.trim());
+  clearTimeout(editTimer);
+  editTimer = setTimeout(() => persistWorkbook(), 350);
+}
+
+/** ============================================================================
+ * 5. NẠP FILE EXCEL (.XLS / .XLSX) NGUYÊN BẢN
+ * ============================================================================ */
+document.getElementById('btnImportExcel').addEventListener('click', () => {
+  document.getElementById('excelInput').click();
+});
+
+document.getElementById('excelInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  e.target.value = '';
+
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: 'array', cellStyles: true });
+  const visibleSheets = getVisibleSheetNames(wb);
+
+  workbook = wb;
+  activeSheetName = visibleSheets[0];
+  fileName = file.name;
+  selectedRowIdx = null;
+  activeCellInfo = null;
+
+  await dbClearPhotos();
+  await persistWorkbook();
+  await renderApp();
+  showToast(`Đã nạp "${file.name}" (${visibleSheets.length} sheet hiển thị)!`);
+});
+
+/** ============================================================================
+ * 6. GPS REALTIME & CHỤP ẢNH GẮN TỌA ĐỘ VÀO DÒNG MỚI HOẶC DÒNG ĐANG CHỌN
+ * ============================================================================ */
+// Ngưỡng chất lượng tọa độ: sai số tối đa (m) và tuổi tối đa của điểm GPS (giây)
+const GPS_MAX_ACCURACY = 10;
+const GPS_MAX_AGE_SEC = 8;
+
+let liveGps = { lat: null, long: null, acc: null, at: null };
+let frozenGps = { lat: null, long: null, acc: null, at: null };
+let captureMode = 'new';
+let gpsLastError = null;
+
+function gpsAgeSec(g = liveGps) {
+  if (!g || !g.at) return Infinity;
+  return (Date.now() - g.at) / 1000;
+}
+
+/** Đánh giá chất lượng tọa độ hiện tại: ok | stale | weak | none */
+function gpsQuality(g = liveGps) {
+  if (!g || g.lat === null) return { level: 'none', text: 'chưa bắt được vệ tinh' };
+  const age = gpsAgeSec(g);
+  if (age > GPS_MAX_AGE_SEC) {
+    return { level: 'stale', text: `tọa độ đã cũ ${Math.round(age)} giây, có thể là của điểm trước` };
+  }
+  if (g.acc > GPS_MAX_ACCURACY) {
+    return { level: 'weak', text: `sai số ±${g.acc}m, vượt ngưỡng ±${GPS_MAX_ACCURACY}m` };
+  }
+  return { level: 'ok', text: `sai số ±${g.acc}m` };
+}
+
+function renderGpsBanner() {
+  const banner = document.getElementById('gpsBanner');
+  const textEl = document.getElementById('gpsText');
+  if (!banner || !textEl) return;
+
+  if (liveGps.lat === null) {
+    textEl.textContent = gpsLastError ? `GPS chưa bật: ${gpsLastError}` : 'Đang dò vệ tinh GPS...';
+    banner.className = 'gps-pill ' + (gpsLastError ? 'warn' : 'searching');
+    return;
+  }
+
+  const q = gpsQuality();
+  const age = Math.round(gpsAgeSec());
+  const ageStr = age <= 1 ? 'vừa xong' : `${age}s trước`;
+  textEl.textContent = `GPS: ${liveGps.lat.toFixed(6)}, ${liveGps.long.toFixed(6)} (±${liveGps.acc}m - ${ageStr})`;
+  banner.className = 'gps-pill ' + (q.level === 'ok' ? 'ready' : 'warn');
+}
+
+if ('geolocation' in navigator) {
+  navigator.geolocation.watchPosition(
+    (pos) => {
+      gpsLastError = null;
+      liveGps = {
+        lat: Number(pos.coords.latitude.toFixed(6)),
+        long: Number(pos.coords.longitude.toFixed(6)),
+        acc: Math.round(pos.coords.accuracy),
+        at: Date.now()
+      };
+      renderGpsBanner();
+    },
+    (err) => {
+      gpsLastError = err.message;
+      renderGpsBanner();
+    },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
+  );
+  // Đếm tuổi tọa độ theo thời gian thực để biết điểm đang đứng yên hay đã cũ
+  setInterval(renderGpsBanner, 1000);
+} else {
+  gpsLastError = 'Thiết bị hoặc trình duyệt không hỗ trợ định vị';
+  renderGpsBanner();
+}
+
+/** Chặn chụp khi tọa độ chưa đạt; trả về true nếu được phép đi tiếp */
+function confirmGpsBeforeCapture() {
+  const q = gpsQuality();
+  if (q.level === 'ok') return true;
+
+  if (q.level === 'none') {
+    return confirm(
+      `Chưa có tọa độ GPS (${gpsLastError || 'đang dò vệ tinh'}).\n\n` +
+      'Nếu chụp bây giờ, ảnh sẽ được lưu nhưng ô Lat/Long để TRỐNG.\n\nVẫn chụp?'
+    );
+  }
+
+  return confirm(
+    `Tọa độ chưa đạt: ${q.text}.\n\n` +
+    `Vị trí hiện có: ${liveGps.lat.toFixed(6)}, ${liveGps.long.toFixed(6)}\n\n` +
+    'Nên đứng ra chỗ thoáng và đợi vài giây cho tọa độ cập nhật.\n\nVẫn chụp với tọa độ này?'
+  );
+}
+
+document.getElementById('btnCaptureNew').addEventListener('click', () => {
+  if (!confirmGpsBeforeCapture()) return;
+  captureMode = 'new';
+  frozenGps = { ...liveGps };
+  document.getElementById('cameraInput').click();
+});
+
+document.getElementById('btnCaptureSelected').addEventListener('click', () => {
+  if (selectedRowIdx === null) return;
+  if (!confirmGpsBeforeCapture()) return;
+  captureMode = 'selected';
+  frozenGps = { ...liveGps };
+  document.getElementById('cameraInput').click();
+});
+
+document.getElementById('cameraInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  e.target.value = '';
+
+  const ws = workbook.Sheets[activeSheetName];
+  const { latCol, longCol, headerRow } = ensureLatLongColumns(ws);
+  const range = XLSX.utils.decode_range(ws['!ref']);
+
+  let targetRow = selectedRowIdx;
+
+  if (captureMode === 'new' || targetRow === null) {
+    targetRow = range.e.r + 1;
+    range.e.r = targetRow;
+    ws['!ref'] = XLSX.utils.encode_range(range);
+
+    const prevCell = ws[XLSX.utils.encode_cell({ r: targetRow - 1, c: 0 })];
+    const prevNum = prevCell && !isNaN(Number(prevCell.v)) ? Number(prevCell.v) : null;
+    if (targetRow > headerRow + 1 && prevNum !== null) {
+      ws[XLSX.utils.encode_cell({ r: targetRow, c: 0 })] = { t: 'n', v: prevNum + 1 };
+    } else if (targetRow === headerRow + 1) {
+      ws[XLSX.utils.encode_cell({ r: targetRow, c: 0 })] = { t: 'n', v: 1 };
+    }
+  }
+
+  const hasGps = writeGpsToRow(ws, targetRow, frozenGps, headerRow);
+
+  await dbPut('photos', {
+    id: `${activeSheetName}::${targetRow}`,
+    sheet: activeSheetName,
+    row: targetRow,
+    blob: file,
+    time: new Date().toLocaleString('vi-VN'),
+    acc: hasGps ? frozenGps.acc : null
+  });
+
+  await persistWorkbook();
+  await renderApp();
+  selectRow(targetRow);
+
+  const rowEl = document.querySelector(`#gridBody tr[data-r="${targetRow}"]`);
+  if (rowEl) rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (hasGps) {
+    showToast(`Đã lưu ảnh & tọa độ (±${frozenGps.acc}m) vào dòng #${targetRow + 1}!`);
+  } else {
+    showToast(`Đã lưu ảnh vào dòng #${targetRow + 1} nhưng CHƯA CÓ TỌA ĐỘ - cần bấm lấy lại GPS!`);
+  }
+});
+
+async function updateRowGps(r) {
+  if (liveGps.lat === null) {
+    showToast('Chip GPS chưa lấy được tọa độ, vui lòng đợi vài giây!');
+    return;
+  }
+  const q = gpsQuality();
+  if (q.level !== 'ok') {
+    const ok = confirm(`Tọa độ chưa đạt: ${q.text}.\n\nVẫn gắn tọa độ này vào dòng #${r + 1}?`);
+    if (!ok) return;
+  }
+  const ws = workbook.Sheets[activeSheetName];
+  const { headerRow } = ensureLatLongColumns(ws);
+  writeGpsToRow(ws, r, liveGps, headerRow);
+
+  await persistWorkbook();
+  await renderApp();
+  selectRow(r);
+  showToast(`Đã cập nhật tọa độ cho dòng #${r + 1} (±${liveGps.acc}m)`);
+}
+
+async function addNewColumnToSheet(colName) {
+  const ws = workbook.Sheets[activeSheetName];
+  const { headerRow } = ensureLatLongColumns(ws);
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  const newColIdx = range.e.c + 1;
+  range.e.c = newColIdx;
+  ws['!ref'] = XLSX.utils.encode_range(range);
+
+  ws[XLSX.utils.encode_cell({ r: headerRow, c: newColIdx })] = { t: 's', v: colName.trim() };
+
+  await persistWorkbook();
+  await renderApp();
+  showToast(`Đã thêm cột "${colName.trim()}"`);
+}
+
+document.getElementById('btnAddCol').addEventListener('click', async () => {
+  const colName = prompt('Nhập tên cột mới cần thêm:');
+  if (!colName || !colName.trim()) return;
+  await addNewColumnToSheet(colName);
+});
+
+/** ============================================================================
+ * 7. THANH CHỌN NHANH (QUICK CHIPS) & GIỌNG NÓI THÔNG MINH (VI-VN)
+ * ============================================================================ */
+function renderChipsForHeader(colHeader, currentVal = '') {
+  const listEl = document.getElementById('chipList');
+  const presets = quickPresets[colHeader] || [];
+  if (!presets.length) {
+    listEl.innerHTML = '<span class="chip-hint">Chưa có nút nhanh — bấm "+ Nút nhanh" hoặc dùng "🎙️ Nói"</span>';
+    return;
+  }
+  listEl.innerHTML = presets
+    .map(
+      (p) => `
+    <button type="button" class="chip ${currentVal === p ? 'active' : ''}" onclick="applyChip('${p.replace(/'/g, "\\'")}')">
+      ${p}
+    </button>`
+    )
+    .join('');
+}
+
+async function applyChip(val) {
+  if (!activeCellInfo) return;
+  const { r, c, el, colHeader } = activeCellInfo;
+  const nextVal = el.innerText.trim() === val ? '' : val;
+  el.innerText = nextVal;
+  onCellEdit(el, r, c);
+  renderChipsForHeader(colHeader, nextVal);
+}
+
+document.getElementById('btnAddChip').addEventListener('click', () => {
+  if (!activeCellInfo) return;
+  const { colHeader, el } = activeCellInfo;
+  const val = prompt(`Thêm nút chọn nhanh cho cột "${colHeader}":`);
+  if (!val || !val.trim()) return;
+  quickPresets[colHeader] = quickPresets[colHeader] || [];
+  if (!quickPresets[colHeader].includes(val.trim())) {
+    quickPresets[colHeader].push(val.trim());
+    saveQuickPresets();
+  }
+  renderChipsForHeader(colHeader, el.innerText.trim());
+});
+
+// Chuẩn hóa khẩu ngữ tiếng Việt (số đếm & ký hiệu nghiệp vụ)
+function normalizeVietnameseSpoken(rawText, colHeader = '') {
+  let text = rawText.trim();
+  const lower = text.toLowerCase();
+  const hLower = colHeader.toLowerCase();
+
+  if (lower === 'hoàn thành') return 'HT';
+  if (lower === 'ích' || lower === 'đánh dấu' || lower === 'x') return 'X';
+
+  const digitMap = {
+    'không': '0', 'một': '1', 'mốt': '1', 'hai': '2', 'ba': '3',
+    'bốn': '4', 'tư': '4', 'năm': '5', 'lăm': '5', 'sáu': '6',
+    'bảy': '7', 'tám': '8', 'chín': '9', 'mười': '10'
+  };
+
+  const isNumericCol = ['stt', 'số lượng', 'đơn giá', 'dây', 'cột', 'sim', '(m)'].some((kw) => hLower.includes(kw));
+  if (isNumericCol) {
+    text = text.replace(/\b(hai|ba|bốn|năm|sáu|bảy|tám|chín)\s+mươi(?:\s+(mốt|hai|ba|tư|bốn|lăm|sáu|bảy|tám|chín))?\b/gi, (_, tens, ones) => {
+      const t = digitMap[tens.toLowerCase()] || '';
+      const o = ones ? (digitMap[ones.toLowerCase()] || '') : '0';
+      return t + o;
+    });
+    text = text.replace(/\bmười\s+(một|hai|ba|bốn|lăm|sáu|bảy|tám|chín)\b/gi, (_, ones) => {
+      return '1' + (digitMap[ones.toLowerCase()] || '');
+    });
+    Object.entries(digitMap).forEach(([word, num]) => {
+      text = text.replace(new RegExp(`\\b${word}\\b`, 'gi'), num);
+    });
+  }
+  return text;
+}
+
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let isListening = false;
+
+if (SpeechRecognition) {
+  recognition = new SpeechRecognition();
+  recognition.lang = 'vi-VN';
+  recognition.interimResults = false;
+
+  recognition.onstart = () => {
+    isListening = true;
+    const btn = document.getElementById('btnVoiceInput');
+    btn.textContent = '🛑 Đang nghe...';
+    btn.style.background = '#dc2626';
+    btn.style.color = '#fff';
+  };
+
+  recognition.onresult = async (event) => {
+    const spoken = event.results[0][0].transcript.trim().replace(/\.$/, '');
+    const lower = spoken.toLowerCase();
+
+    // 1. Ra lệnh thêm cột mới bằng giọng nói: "Thêm cột ..."
+    if (lower.startsWith('thêm cột ')) {
+      const newCol = spoken.slice(9).trim();
+      if (newCol) {
+        await addNewColumnToSheet(newCol.charAt(0).toUpperCase() + newCol.slice(1));
+      }
+      return;
+    }
+
+    // 2. Điền vào ô đang chọn (tự động chuẩn hóa số/ký hiệu)
+    if (activeCellInfo) {
+      const { r, c, el, colHeader } = activeCellInfo;
+      const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
+      el.innerText = finalVal;
+      onCellEdit(el, r, c);
+      renderChipsForHeader(colHeader, finalVal);
+      showToast(`🎙️ ${colHeader}: "${finalVal}"`);
+    } else {
+      showToast(`🎙️ Nghe được: "${spoken}" (Hãy chạm 1 ô trên bảng trước khi nói)`);
+    }
+  };
+
+  recognition.onerror = (e) => {
+    if (e.error === 'network') showToast('Mất mạng & máy chưa tải gói giọng nói Offline!');
+    else if (e.error !== 'aborted') showToast(`Lỗi mic: ${e.error}`);
+  };
+
+  recognition.onend = () => {
+    isListening = false;
+    const btn = document.getElementById('btnVoiceInput');
+    btn.style.background = '#fee2e2';
+    btn.style.color = '#b91c1c';
+    refreshVoiceButton();
+  };
+}
+
+/** Nhận giọng nói cần gửi âm thanh lên máy chủ, mất mạng là không dùng được */
+function refreshVoiceButton() {
+  const btn = document.getElementById('btnVoiceInput');
+  if (!btn || isListening) return;
+  const offline = !navigator.onLine;
+  btn.disabled = offline || !recognition;
+  btn.style.opacity = btn.disabled ? '0.45' : '1';
+  btn.title = offline
+    ? 'Mất mạng: chức năng nói cần Internet, hãy gõ tay'
+    : 'Nhập nội dung ô đang chọn bằng giọng nói';
+  btn.textContent = offline ? '🎙️ Nói (mất mạng)' : '🎙️ Nói';
+}
+
+window.addEventListener('online', refreshVoiceButton);
+window.addEventListener('offline', refreshVoiceButton);
+refreshVoiceButton();
+
+document.getElementById('btnVoiceInput').addEventListener('click', () => {
+  if (!recognition) return alert('Trình duyệt không hỗ trợ giọng nói!');
+  if (!navigator.onLine) return showToast('Mất mạng: chức năng Nói cần Internet, hãy gõ tay.');
+  isListening ? recognition.stop() : recognition.start();
+});
+
+/** ============================================================================
+ * 8. XUẤT EXCEL (.XLSX) NGUYÊN BẢN & TẢI ẢNH ĐÓNG DẤU (.ZIP)
+ * ============================================================================ */
+document.getElementById('btnExportExcel').addEventListener('click', () => {
+  if (!workbook) return;
+  const outName = fileName.replace(/\.(xls|xlsx)$/i, '') + '_DaCapNhat.xlsx';
+  XLSX.writeFile(workbook, outName);
+  showToast(`Đã xuất file ${outName}`);
+});
+
+function stampImageBlob(rawBlob, infoLines) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    const url = URL.createObjectURL(rawBlob);
+    img.onload = () => {
+      const canvas = document.getElementById('stampCanvas');
+      const maxW = 1600;
+      const scale = img.width > maxW ? maxW / img.width : 1;
+      canvas.width = img.width * scale;
+      canvas.height = img.height * scale;
+
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const fontSize = Math.max(22, Math.round(canvas.width * 0.024));
+      const lineH = fontSize * 1.35;
+      const pad = fontSize * 0.75;
+      const boxH = infoLines.length * lineH + pad * 2;
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+      ctx.fillRect(0, canvas.height - boxH, canvas.width, boxH);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `bold ${fontSize}px sans-serif`;
+      infoLines.forEach((line, i) => {
+        ctx.fillText(line, pad, canvas.height - boxH + pad + lineH * (i + 0.8));
+      });
+
+      canvas.toBlob((blob) => {
+        URL.revokeObjectURL(url);
+        resolve(blob);
+      }, 'image/jpeg', 0.88);
+    };
+    img.src = url;
+  });
+}
+
+document.getElementById('btnExportZip').addEventListener('click', async () => {
+  const photos = await dbGetAll('photos');
+  if (!photos.length) return alert('Chưa có ảnh nào được chụp!');
+
+  const btn = document.getElementById('btnExportZip');
+  btn.disabled = true;
+  btn.textContent = '⏳ Đang nén ảnh...';
+
+  try {
+    const zip = new JSZip();
+    for (const p of photos) {
+      const ws = workbook.Sheets[p.sheet];
+      if (!ws) continue;
+      const { latCol, longCol, headerRow } = ensureLatLongColumns(ws);
+      const { accCol, timeCol } = ensureMetaColumns(ws, headerRow);
+      const range = XLSX.utils.decode_range(ws['!ref']);
+
+      const rowTexts = [];
+      for (let c = 0; c <= range.e.c; c++) {
+        if (c === latCol || c === longCol || c === accCol || c === timeCol) continue;
+        const cell = ws[XLSX.utils.encode_cell({ r: p.row, c })];
+        if (cell && String(cell.v ?? '').trim() !== '') {
+          rowTexts.push(String(cell.v).trim());
+        }
+      }
+
+      const latCell = ws[XLSX.utils.encode_cell({ r: p.row, c: latCol })];
+      const longCell = ws[XLSX.utils.encode_cell({ r: p.row, c: longCol })];
+      const latStr = latCell ? (latCell.w || latCell.v) : 'Chưa có';
+      const longStr = longCell ? (longCell.w || longCell.v) : 'Chưa có';
+
+      const accCell = ws[XLSX.utils.encode_cell({ r: p.row, c: accCol })];
+      const accVal = p.acc != null ? p.acc : (accCell ? accCell.v : null);
+      const accStr = accVal != null ? `±${accVal}m` : 'không rõ';
+
+      const lines = [
+        `[${p.sheet}] ${rowTexts.slice(0, 3).join(' - ') || 'Dòng ' + (p.row + 1)}`,
+        `Lat: ${latStr} | Long: ${longStr}`,
+        `Sai số: ${accStr} | ${p.time}`
+      ];
+
+      const stamped = await stampImageBlob(p.blob, lines);
+      const safeLabel = (rowTexts[0] || `Dong_${p.row + 1}`).replace(/[^a-zA-Z0-9\u00C0-\u1EF9_-]/g, '_').slice(0, 25);
+      zip.file(`${p.sheet}_${safeLabel}.jpg`, stamped);
+    }
+
+    const content = await zip.generateAsync({ type: 'blob' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(content);
+    a.download = `Anh_KhaoSat_${new Date().toISOString().slice(0, 10)}.zip`;
+    a.click();
+    showToast('Đã xuất xong file ảnh .zip!');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🗜️ Tải ảnh (.zip)';
+  }
+});
+
+document.getElementById('btnResetSession').addEventListener('click', async () => {
+  if (!confirm('Xóa dữ liệu hiện tại để quay về mẫu Biểu 6 trống?')) return;
+  await dbClearPhotos();
+  workbook = createDefaultWorkbook();
+  activeSheetName = 'Bieu_6';
+  fileName = 'Mau_Bieu_6.xlsx';
+  selectedRowIdx = null;
+  await persistWorkbook();
+  await renderApp();
+});
+
+/** ============================================================================
+ * 9. KHỞI CHẠY ỨNG DỤNG
+ * ============================================================================ */
+(async function init() {
+  const saved = await dbGet('state', 'workbookData');
+  if (saved && saved.buffer) {
+    workbook = XLSX.read(saved.buffer, { type: 'array', cellStyles: true });
+    const visibleSheets = getVisibleSheetNames(workbook);
+    activeSheetName = visibleSheets.includes(saved.activeSheetName) ? saved.activeSheetName : visibleSheets[0];
+    fileName = saved.fileName || 'KhaoSat.xlsx';
+  } else {
+    workbook = createDefaultWorkbook();
+    activeSheetName = 'Bieu_6';
+  }
+  await renderApp();
+})();

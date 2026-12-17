@@ -1,0 +1,5 @@
+# File tam cua he dieu hanh
+Thumbs.db
+.DS_Store
+*.xlsx
+!Mau_Bieu_*.xlsx
