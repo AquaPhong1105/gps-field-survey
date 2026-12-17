@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v11';
+const APP_VERSION = 'v12';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -1087,6 +1087,196 @@ function voiceColumnExists(colName) {
   }
 }
 
+/** ============================================================================
+ * 7a. HỘP MIC TRÒN + XÁC NHẬN LỆNH TRƯỚC KHI THỰC THI
+ *  - Bấm Nói -> hiện vòng tròn mic, vòng sáng phồng lên theo độ to của giọng.
+ *  - Nghe xong -> hiện lệnh máy hiểu được -> người dùng bấm Xác nhận mới chạy.
+ * ============================================================================ */
+let micPendingAction = null; // hàm chạy khi bấm Xác nhận
+let micRetryAction = null;   // hàm chạy khi bấm Nói lại
+let micLevelCtx = null;
+let micLevelStream = null;
+let micLevelRaf = null;
+
+function micEl(id) {
+  return document.getElementById(id);
+}
+
+function micBoxOpen(mode) {
+  const box = micEl('micOverlay');
+  if (!box) return;
+  micPendingAction = null;
+  micRetryAction = null;
+  box.dataset.mode = mode;
+  box.hidden = false;
+  const orb = micEl('micOrb');
+  orb.classList.remove('thinking', 'loud');
+  orb.classList.add('listening');
+  micEl('micTitle').textContent = mode === 'ai' ? '🤖 Đang nghe (AI)' : '🎙️ Đang nghe';
+  micEl('micHint').textContent = 'Nói xong bấm Dừng. Máy sẽ hỏi lại trước khi sửa bảng.';
+  micEl('micHeard').hidden = true;
+  micEl('micHeard').textContent = '';
+  micEl('micCmd').hidden = true;
+  micEl('micCmd').innerHTML = '';
+  micEl('micStop').hidden = false;
+  micEl('micConfirm').hidden = true;
+  micEl('micRetry').hidden = true;
+}
+
+function micBoxClose() {
+  const box = micEl('micOverlay');
+  if (!box) return;
+  box.hidden = true;
+  micPendingAction = null;
+  micRetryAction = null;
+  micLevelStop();
+}
+
+function micBoxIsOpen() {
+  const box = micEl('micOverlay');
+  return !!box && !box.hidden;
+}
+
+function micBoxThinking(text) {
+  if (!micBoxIsOpen()) return;
+  const orb = micEl('micOrb');
+  orb.classList.remove('listening', 'loud');
+  orb.classList.add('thinking');
+  micEl('micTitle').textContent = text || 'Đang xử lý...';
+  micEl('micHint').textContent = 'Chờ một chút nhé';
+  micEl('micStop').hidden = true;
+  micLevelStop();
+}
+
+/**
+ * Hiện kết quả nghe được rồi CHỜ người dùng bấm Xác nhận.
+ * @param {{heard?:string,title?:string,warn?:string,lines?:Array,run?:Function,retry?:Function}} o
+ */
+function micBoxAskConfirm(o) {
+  if (!micBoxIsOpen()) {
+    if (o && o.run) o.run();
+    return;
+  }
+  const orb = micEl('micOrb');
+  orb.classList.remove('listening', 'thinking', 'loud');
+  micEl('micTitle').textContent = o.title || 'Xác nhận lệnh';
+  micEl('micHint').textContent = o.warn || (o.run ? 'Đúng thì bấm Xác nhận, sai thì bấm Nói lại.' : 'Hãy nói lại nhé.');
+
+  const heard = micEl('micHeard');
+  heard.hidden = !o.heard;
+  heard.textContent = o.heard ? '🗣️ "' + o.heard + '"' : '';
+
+  const cmd = micEl('micCmd');
+  if (o.lines && o.lines.length) {
+    cmd.hidden = false;
+    cmd.innerHTML = o.lines
+      .map((l) => '<div class="mic-row"><span>' + escapeHtml(l.k) + '</span><b>' + escapeHtml(l.v) + '</b></div>')
+      .join('');
+  } else {
+    cmd.hidden = true;
+    cmd.innerHTML = '';
+  }
+
+  micEl('micStop').hidden = true;
+  micEl('micConfirm').hidden = !o.run;
+  micEl('micRetry').hidden = false;
+  micPendingAction = o.run || null;
+  micRetryAction = o.retry || null;
+}
+
+/** Đo độ to của giọng nói để vòng tròn sáng lên theo. */
+async function micLevelStart(stream) {
+  micLevelStop();
+  try {
+    let own = false;
+    if (!stream) {
+      micLevelStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = micLevelStream;
+      own = true;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    micLevelCtx = new Ctx();
+    const src = micLevelCtx.createMediaStreamSource(stream);
+    const an = micLevelCtx.createAnalyser();
+    an.fftSize = 512;
+    src.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const tick = () => {
+      an.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+      }
+      const lvl = Math.min(1, Math.sqrt(sum / buf.length) * 6);
+      const orb = micEl('micOrb');
+      if (orb) {
+        orb.style.setProperty('--lvl', lvl.toFixed(3));
+        orb.classList.toggle('loud', lvl > 0.1);
+      }
+      micLevelRaf = requestAnimationFrame(tick);
+    };
+    tick();
+    if (own) dlog('MIC', 'Mở luồng đo mức âm riêng cho vòng tròn');
+  } catch (e) {
+    dlog('MIC', 'Không đo được mức âm: ' + e.message);
+  }
+}
+
+function micLevelStop() {
+  if (micLevelRaf) {
+    cancelAnimationFrame(micLevelRaf);
+    micLevelRaf = null;
+  }
+  if (micLevelCtx) {
+    try { micLevelCtx.close(); } catch (e) { /* bỏ qua */ }
+    micLevelCtx = null;
+  }
+  if (micLevelStream) {
+    micLevelStream.getTracks().forEach((t) => t.stop());
+    micLevelStream = null;
+  }
+  const orb = micEl('micOrb');
+  if (orb) {
+    orb.style.setProperty('--lvl', '0');
+    orb.classList.remove('loud');
+  }
+}
+
+/** Dựng nội dung xác nhận cho lệnh sửa ô, dùng chung cho cả mic thường và AI. */
+function micBuildSetConfirm(heard, cmd, retry) {
+  let colHeader = cmd.colName;
+  let warn = '';
+  let ok = true;
+  try {
+    const ws = workbook.Sheets[activeSheetName];
+    const { headerRow } = ensureLatLongColumns(ws);
+    const c = findColumnByName(ws, headerRow, cmd.colName);
+    if (c === -1) {
+      ok = false;
+      warn = 'Không tìm thấy cột "' + cmd.colName + '" trong bảng. Hãy nói lại tên cột.';
+    } else {
+      colHeader = getColumnHeaderName(ws, c, headerRow);
+    }
+  } catch (e) {
+    ok = false;
+    warn = 'Chưa mở bảng nào để sửa.';
+  }
+  const value = ok ? normalizeVietnameseSpoken(cmd.value, colHeader) : cmd.value;
+  return {
+    heard: heard,
+    title: ok ? 'Xác nhận lệnh sửa' : 'Không khớp cột',
+    warn: warn || undefined,
+    lines: [
+      { k: 'Cột', v: colHeader },
+      { k: 'Dòng', v: String(cmd.row) },
+      { k: 'Nội dung mới', v: value }
+    ],
+    run: ok ? () => applyVoiceSetCommand(cmd) : null,
+    retry: retry
+  };
+}
+
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognition = null;
 let isListening = false;
@@ -1114,13 +1304,22 @@ if (SpeechRecognition) {
     }
     if (!alts.length) return;
     dlog('GIONG-NOI', `Nghe duoc ${alts.length} phuong an`, alts);
+    micBoxThinking('Đang hiểu câu lệnh...');
+    const sayAgain = () => startBrowserVoice();
 
     // 1. Ra lệnh thêm cột mới bằng giọng nói: "Thêm cột ..."
     for (const alt of alts) {
       if (alt.toLowerCase().startsWith('thêm cột ')) {
         const newCol = alt.slice(9).trim();
         if (newCol) {
-          await addNewColumnToSheet(newCol.charAt(0).toUpperCase() + newCol.slice(1));
+          const colName = newCol.charAt(0).toUpperCase() + newCol.slice(1);
+          micBoxAskConfirm({
+            heard: alt,
+            title: 'Thêm cột mới',
+            lines: [{ k: 'Tên cột', v: colName }],
+            run: () => addNewColumnToSheet(colName),
+            retry: sayAgain
+          });
           return;
         }
       }
@@ -1142,12 +1341,17 @@ if (SpeechRecognition) {
     const chosen = best || anySet;
     if (chosen) {
       dlog('GIONG-NOI', best ? `Chon phuong an khop cot: "${chosen.alt}"` : `Khong phuong an nao khop cot, dung: "${chosen.alt}"`, chosen.cmd);
-      await applyVoiceSetCommand(chosen.cmd);
+      micBoxAskConfirm(micBuildSetConfirm(chosen.alt, chosen.cmd, sayAgain));
       return;
     }
     if (unclear) {
       dlog('GIONG-NOI', 'Chua hieu lenh', unclear);
-      showToast(`Chưa hiểu (${unclear.cmd.reason}). Mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
+      micBoxAskConfirm({
+        heard: unclear.alt,
+        title: 'Chưa hiểu câu lệnh',
+        warn: `${unclear.cmd.reason}. Mẫu: sửa <tên cột> dòng <số> là <nội dung>`,
+        retry: sayAgain
+      });
       return;
     }
 
@@ -1156,17 +1360,38 @@ if (SpeechRecognition) {
     if (activeCellInfo) {
       const { r, c, el, colHeader } = activeCellInfo;
       const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
-      el.innerText = finalVal;
-      onCellEdit(el, r, c);
-      renderChipsForHeader(colHeader, finalVal);
-      showToast(`🎙️ ${colHeader}: "${finalVal}"`);
+      micBoxAskConfirm({
+        heard: spoken,
+        title: 'Điền vào ô đang chọn',
+        lines: [{ k: 'Cột', v: colHeader }, { k: 'Nội dung', v: finalVal }],
+        run: () => {
+          el.innerText = finalVal;
+          onCellEdit(el, r, c);
+          renderChipsForHeader(colHeader, finalVal);
+          showToast(`🎙️ ${colHeader}: "${finalVal}"`);
+        },
+        retry: sayAgain
+      });
     } else {
-      showToast(`🎙️ Nghe được: "${spoken}" (Hãy chạm 1 ô trên bảng trước khi nói)`);
+      micBoxAskConfirm({
+        heard: spoken,
+        title: 'Chưa chọn ô nào',
+        warn: 'Hãy đóng hộp này, chạm 1 ô trên bảng rồi nói lại.',
+        retry: sayAgain
+      });
     }
   };
 
   recognition.onerror = (e) => {
     dlog('MIC', `Lỗi: ${e.error}`);
+    if (micBoxIsOpen() && e.error !== 'aborted') {
+      const msg = e.error === 'network'
+        ? 'Mất mạng và máy chưa tải gói giọng nói Offline.'
+        : (e.error === 'no-speech' ? 'Không nghe thấy gì, hãy nói gần mic hơn.' : `Lỗi mic: ${e.error}`);
+      micBoxAskConfirm({ title: 'Không nghe được', warn: msg, retry: () => startBrowserVoice() });
+      if (e.error !== 'not-allowed' && e.error !== 'service-not-allowed') return;
+      micBoxClose();
+    }
     if (e.error === 'network') {
       showToast('Mất mạng & máy chưa tải gói giọng nói Offline!');
     } else if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
@@ -1181,6 +1406,9 @@ if (SpeechRecognition) {
 
   recognition.onend = () => {
     isListening = false;
+    // Vong tron van dang "listening" nghia la khong co ket qua nao ve -> dong hop
+    const orb = micEl('micOrb');
+    if (micBoxIsOpen() && orb && orb.classList.contains('listening')) micBoxClose();
     const btn = document.getElementById('btnVoiceInput');
     btn.style.background = '#fee2e2';
     btn.style.color = '#b91c1c';
@@ -1255,21 +1483,62 @@ async function ensureMicPermission() {
   }
 }
 
-document.getElementById('btnVoiceInput').addEventListener('click', async () => {
+async function startBrowserVoice() {
   if (!recognition) return alert('Trình duyệt không hỗ trợ giọng nói!');
   if (!navigator.onLine) return showToast('Mất mạng: chức năng Nói cần Internet, hãy gõ tay.');
-  if (isListening) return recognition.stop();
+  if (isListening) {
+    try { recognition.stop(); } catch (e) { /* bỏ qua */ }
+    return;
+  }
 
   const ok = await ensureMicPermission();
   if (!ok) return;
 
+  micBoxOpen('browser');
+  micLevelStart(null);
   try {
     recognition.start();
   } catch (e) {
     dlog('MIC', `Không khởi động được: ${e.message}`);
+    micBoxClose();
     showToast('Không bật được mic, thử tải lại trang');
   }
+}
+
+document.getElementById('btnVoiceInput').addEventListener('click', startBrowserVoice);
+
+// Ba nut cua hop mic tron
+if (micEl('micOverlay')) {
+micEl('micStop').addEventListener('click', async () => {
+  const mode = micEl('micOverlay').dataset.mode;
+  if (mode === 'ai') await stopAiRecording();
+  else if (recognition) { try { recognition.stop(); } catch (e) { /* bỏ qua */ } }
 });
+
+micEl('micConfirm').addEventListener('click', async () => {
+  const run = micPendingAction;
+  micBoxClose();
+  if (run) await run();
+});
+
+micEl('micRetry').addEventListener('click', async () => {
+  const again = micRetryAction;
+  micBoxClose();
+  if (again) await again();
+});
+
+micEl('micCancel').addEventListener('click', async () => {
+  const mode = micEl('micOverlay').dataset.mode;
+  if (mode === 'ai') {
+    aiCancelled = true;
+    await stopAiRecording();
+  } else if (isListening && recognition) {
+    try { recognition.abort(); } catch (e) { /* bỏ qua */ }
+  }
+  micBoxClose();
+  showToast('Đã hủy, không sửa gì cả');
+});
+}
 
 
 /** ============================================================================
@@ -1295,6 +1564,7 @@ let aiRecorder = null;
 let aiChunks = [];
 let aiStream = null;
 let aiBusy = false;
+let aiCancelled = false;
 
 function getAiCfg() {
   let cfg = null;
@@ -1447,6 +1717,7 @@ function refreshAiButton() {
   btn.disabled = offline;
   btn.style.opacity = offline ? '0.45' : '1';
   btn.textContent = aiRecorder ? '🛑 Dừng (AI)' : (hasKey ? '🤖 Nói AI' : '🔑 Bật AI');
+  if (!aiRecorder) { btn.style.background = ''; btn.style.color = ''; }
   btn.title = offline
     ? 'Mất mạng: nhận dạng bằng AI cần Internet'
     : (hasKey ? 'Nói bằng AI (chính xác hơn, biết tên cột trong bảng)' : 'Dán khóa Gemini để bật nhận dạng bằng AI');
@@ -1558,9 +1829,10 @@ async function askAiToTranscribe(base64) {
   return JSON.parse(cleaned);
 }
 
-async function applyAiResult(out) {
+function confirmAiResult(out) {
   const spoken = String((out && out.nguyen_van) || '').trim();
   const lenh = out && out.lenh;
+  const sayAgain = () => startAiVoice();
 
   if (lenh && lenh.cot && lenh.dong) {
     const cmd = {
@@ -1571,24 +1843,37 @@ async function applyAiResult(out) {
     };
     dlog('AI', 'AI hiểu thành lệnh', cmd);
     if (cmd.row && cmd.value) {
-      await applyVoiceSetCommand(cmd);
+      micBoxAskConfirm(micBuildSetConfirm(spoken || '(AI nghe được lệnh)', cmd, sayAgain));
       return;
     }
   }
 
   if (!spoken) {
-    showToast('AI không nghe được gì, nói lại gần mic hơn nhé');
+    micBoxAskConfirm({ title: 'AI không nghe được gì', warn: 'Hãy nói lại gần mic hơn.', retry: sayAgain });
     return;
   }
   if (activeCellInfo) {
     const { r, c, el, colHeader } = activeCellInfo;
     const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
-    el.innerText = finalVal;
-    onCellEdit(el, r, c);
-    renderChipsForHeader(colHeader, finalVal);
-    showToast(`🤖 ${colHeader}: "${finalVal}"`);
+    micBoxAskConfirm({
+      heard: spoken,
+      title: 'Điền vào ô đang chọn',
+      lines: [{ k: 'Cột', v: colHeader }, { k: 'Nội dung', v: finalVal }],
+      run: () => {
+        el.innerText = finalVal;
+        onCellEdit(el, r, c);
+        renderChipsForHeader(colHeader, finalVal);
+        showToast(`🤖 ${colHeader}: "${finalVal}"`);
+      },
+      retry: sayAgain
+    });
   } else {
-    showToast(`🤖 Nghe được: "${spoken}" (Hãy chạm 1 ô trên bảng trước khi nói)`);
+    micBoxAskConfirm({
+      heard: spoken,
+      title: 'Chưa chọn ô nào',
+      warn: 'Hãy đóng hộp này, chạm 1 ô trên bảng rồi nói lại.',
+      retry: sayAgain
+    });
   }
 }
 
@@ -1627,7 +1912,14 @@ async function startAiRecording() {
 
   aiRecorder.onstop = async () => {
     if (aiStream) { aiStream.getTracks().forEach((t) => t.stop()); aiStream = null; }
+    if (aiCancelled) {
+      aiCancelled = false;
+      dlog('AI', 'Người dùng bấm Hủy, bỏ đoạn ghi âm');
+      refreshAiButton();
+      return;
+    }
     aiBusy = true;
+    micBoxThinking('🤖 AI đang nghe...');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ AI đang nghe...'; }
     try {
       const blob = new Blob(aiChunks, { type: aiChunks[0] ? aiChunks[0].type : 'audio/webm' });
@@ -1635,11 +1927,16 @@ async function startAiRecording() {
       if (blob.size < 2000) throw new Error('Đoạn ghi âm quá ngắn');
       const { base64, seconds } = await blobToWav16k(blob);
       dlog('AI', `Đã nén thành WAV ${seconds.toFixed(1)} giây, gửi lên AI`);
+      micBoxThinking('🤖 Đang gửi lên AI...');
       const out = await askAiToTranscribe(base64);
-      await applyAiResult(out);
+      confirmAiResult(out);
     } catch (e) {
       dlog('AI', `Lỗi: ${e.message}`);
-      showToast(`AI lỗi: ${e.message}`);
+      if (micBoxIsOpen()) {
+        micBoxAskConfirm({ title: 'AI gặp lỗi', warn: e.message, retry: () => startAiVoice() });
+      } else {
+        showToast(`AI lỗi: ${e.message}`);
+      }
     } finally {
       aiBusy = false;
       if (btn) btn.disabled = false;
@@ -1648,6 +1945,8 @@ async function startAiRecording() {
   };
 
   aiRecorder.start();
+  micBoxOpen('ai');
+  micLevelStart(aiStream);
   if (btn) {
     btn.textContent = '🛑 Dừng (AI)';
     btn.style.background = '#dc2626';
@@ -1657,20 +1956,22 @@ async function startAiRecording() {
   setTimeout(() => { if (aiRecorder) stopAiRecording(); }, 20000);
 }
 
+async function startAiVoice() {
+  if (aiBusy) return;
+  if (!navigator.onLine) return showToast('Mất mạng: nhận dạng bằng AI cần Internet.');
+  if (!getAiKey()) return openAiSetup();
+  const btn = document.getElementById('btnAiVoice');
+  if (aiRecorder) {
+    await stopAiRecording();
+    if (btn) { btn.style.background = ''; btn.style.color = ''; }
+    return;
+  }
+  await startAiRecording();
+}
+
 const btnAiVoiceEl = document.getElementById('btnAiVoice');
 if (btnAiVoiceEl) {
-  btnAiVoiceEl.addEventListener('click', async () => {
-    if (aiBusy) return;
-    if (!navigator.onLine) return showToast('Mất mạng: nhận dạng bằng AI cần Internet.');
-    if (!getAiKey()) return openAiSetup();
-    if (aiRecorder) {
-      await stopAiRecording();
-      btnAiVoiceEl.style.background = '';
-      btnAiVoiceEl.style.color = '';
-      return;
-    }
-    await startAiRecording();
-  });
+  btnAiVoiceEl.addEventListener('click', startAiVoice);
   // Giữ lâu để đổi hoặc xóa khóa API
   let aiHoldTimer = null;
   const holdStart = () => { aiHoldTimer = setTimeout(() => { aiHoldTimer = null; openAiSetup(); }, 700); };

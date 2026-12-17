@@ -50,7 +50,7 @@
       </div>
     </div>
     <div id="chipList" class="chip-list">
-      <span class="chip-hint">Chạm vào 1 ô bất kỳ trên bảng để nhập chữ, chọn nhanh, bấm 🎙️ Nói hoặc 🤖 Nói AI (giữ lâu nút AI để đổi khóa)</span>
+      <span class="chip-hint">Chạm vào 1 ô bất kỳ trên bảng để nhập chữ, chọn nhanh, bấm 🎙️ Nói hoặc 🤖 Nói AI. Máy sẽ hiện lệnh để bạn xác nhận trước khi sửa (giữ lâu nút AI để đổi khóa)</span>
     </div>
   </section>
 
@@ -138,6 +138,27 @@
         <button class="btn btn-success" onclick="copyDebugLog()">📋 Chép nhật ký</button>
         <button class="btn btn-danger-outline" onclick="clearDebugLog()">Xóa</button>
         <button class="btn btn-outline" onclick="closeDebugPanel()">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hộp mic tròn: nghe -> xem lệnh -> xác nhận mới thực thi -->
+  <div id="micOverlay" class="overlay mic-overlay" hidden>
+    <div class="overlay-box mic-box">
+      <div id="micOrb" class="mic-orb">
+        <span class="mic-ring"></span>
+        <span class="mic-ring mic-ring-2"></span>
+        <span class="mic-face">🎙️</span>
+      </div>
+      <strong id="micTitle" class="mic-title">Đang nghe</strong>
+      <p id="micHint" class="mic-hint"></p>
+      <p id="micHeard" class="mic-heard" hidden></p>
+      <div id="micCmd" class="mic-cmd" hidden></div>
+      <div class="overlay-actions mic-actions">
+        <button id="micStop" class="btn btn-warning">⏹ Dừng, nghe xong rồi</button>
+        <button id="micConfirm" class="btn btn-success" hidden>✅ Xác nhận &amp; thực thi</button>
+        <button id="micRetry" class="btn btn-outline" hidden>🔁 Nói lại</button>
+        <button id="micCancel" class="btn btn-danger-outline">Hủy</button>
       </div>
     </div>
   </div>
