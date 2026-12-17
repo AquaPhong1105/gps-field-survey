@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "gps-survey-ai",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": true },
+  "vars": {
+    "UPSTREAM_BASE": "https://api.shopaikey.com",
+    "ALLOWED_MODELS": "gemini-2.5-flash,gemini-3-flash-preview",
+    // Để trống là cho mọi nơi gọi. Muốn siết thì điền, cách nhau dấu phẩy.
+    "ALLOWED_ORIGIN": ""
+  }
+  // APP_PASS và UPSTREAM_KEY là SECRET, KHÔNG đặt ở đây.
+  // Đặt bằng: npx wrangler secret put APP_PASS
+  //           npx wrangler secret put UPSTREAM_KEY
+}
