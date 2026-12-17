@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gps-survey-pwa-v9';
+const CACHE_NAME = 'gps-survey-pwa-v10';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',

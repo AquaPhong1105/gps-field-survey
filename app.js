@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -1282,6 +1282,11 @@ document.getElementById('btnVoiceInput').addEventListener('click', async () => {
 const AI_CFG_STORE = 'gps_ai_cfg';
 const AI_KEY_STORE = 'gps_ai_key';
 const AI_PROVIDERS = {
+  worker: {
+    label: 'Cổng riêng Cloudflare', base: '', model: 'gemini-2.5-flash',
+    keyLabel: 'Mật khẩu chung', keyHint: 'mật khẩu do người quản lý phát',
+    note: 'Khóa API thật nằm trong cổng Cloudflare, không nằm trong máy này. Mỗi người chỉ cần mật khẩu chung.'
+  },
   shopaikey: { label: 'ShopAIKey (khóa sk-...)', base: 'https://api.shopaikey.com', model: 'gemini-2.5-flash' },
   google: { label: 'Google trực tiếp (AI Studio)', base: 'https://generativelanguage.googleapis.com', model: 'gemini-2.5-flash' },
   custom: { label: 'Khác (tự nhập địa chỉ)', base: '', model: 'gemini-2.5-flash' }
@@ -1338,6 +1343,7 @@ function openAiSetup() {
   document.getElementById('aiModel').value = cfg.model;
   document.getElementById('aiKey').value = cfg.key;
   document.getElementById('aiTestResult').textContent = '';
+  applyAiProviderLabels(cfg.provider);
   box.hidden = false;
 }
 
@@ -1350,9 +1356,30 @@ function onAiProviderChange() {
   const p = document.getElementById('aiProvider').value;
   const preset = AI_PROVIDERS[p];
   if (!preset) return;
-  if (p !== 'custom') {
+  if (p !== 'custom' && p !== 'worker') {
     document.getElementById('aiBase').value = preset.base;
-    if (!document.getElementById('aiModel').value.trim()) document.getElementById('aiModel').value = preset.model;
+  }
+  if (!document.getElementById('aiModel').value.trim()) document.getElementById('aiModel').value = preset.model;
+  applyAiProviderLabels(p);
+}
+
+/** Đổi nhãn ô khóa: cổng Cloudflare thì đó là mật khẩu chung, không phải khóa API */
+function applyAiProviderLabels(p) {
+  const preset = AI_PROVIDERS[p] || {};
+  const lbl = document.getElementById('aiKeyLabel');
+  const inp = document.getElementById('aiKey');
+  const note = document.getElementById('aiNote');
+  const baseInp = document.getElementById('aiBase');
+  if (lbl) lbl.textContent = preset.keyLabel || 'Khóa API';
+  if (inp) inp.placeholder = preset.keyHint || 'sk-... hoặc AIza...';
+  if (note) {
+    note.textContent = preset.note
+      || 'Khóa chỉ nằm trong máy này. App gửi đoạn ghi âm thẳng tới máy chủ trên, không qua đâu khác.';
+  }
+  if (baseInp) {
+    baseInp.placeholder = p === 'worker'
+      ? 'https://gps-survey-ai.<tên>.workers.dev'
+      : 'https://api.shopaikey.com';
   }
 }
 

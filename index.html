@@ -100,6 +100,7 @@
       <div class="ai-form">
         <label>Nhà cung cấp khóa
           <select id="aiProvider" onchange="onAiProviderChange()">
+            <option value="worker">Cổng riêng Cloudflare (chỉ cần mật khẩu chung)</option>
             <option value="shopaikey">ShopAIKey (khóa sk-...)</option>
             <option value="google">Google trực tiếp (AI Studio)</option>
             <option value="custom">Khác (tự nhập địa chỉ)</option>
@@ -111,10 +112,10 @@
         <label>Model
           <input id="aiModel" type="text" spellcheck="false" placeholder="gemini-2.5-flash" />
         </label>
-        <label>Khóa API
+        <label><span id="aiKeyLabel">Khóa API</span>
           <input id="aiKey" type="text" spellcheck="false" autocomplete="off" placeholder="sk-... hoặc AIza..." />
         </label>
-        <p class="ai-note">Khóa chỉ nằm trong máy này. App gửi đoạn ghi âm thẳng tới máy chủ trên, không qua đâu khác.</p>
+        <p id="aiNote" class="ai-note">Khóa chỉ nằm trong máy này. App gửi đoạn ghi âm thẳng tới máy chủ trên, không qua đâu khác.</p>
         <p id="aiTestResult" class="ai-test"></p>
       </div>
       <div class="overlay-actions">
