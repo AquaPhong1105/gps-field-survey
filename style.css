@@ -301,3 +301,88 @@ tr.row-selected td {
   white-space: nowrap;
 }
 .toast.show { opacity: 1; }
+/* ===== Lớp phủ dùng chung: xem ảnh & nhật ký gỡ lỗi ===== */
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  z-index: 50;
+}
+
+.overlay[hidden] { display: none; }
+
+.overlay-box {
+  background: #fff;
+  border-radius: 12px;
+  width: 100%;
+  max-width: 560px;
+  max-height: 92dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.overlay-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.overlay-close {
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.overlay-actions {
+  display: flex;
+  gap: 8px;
+  padding: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.overlay-actions .btn { flex: 1; font-size: 13px; padding: 10px 6px; }
+
+.viewer-img {
+  width: 100%;
+  max-height: 62dvh;
+  object-fit: contain;
+  background: #0f172a;
+}
+
+.viewer-info {
+  padding: 8px 12px;
+  font-size: 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+.debug-body {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 11px;
+  line-height: 1.5;
+  font-family: ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  flex: 1;
+  background: #0f172a;
+  color: #bbf7d0;
+}
+
+#btnDebug {
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: #fff;
+}

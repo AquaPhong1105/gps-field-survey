@@ -14,6 +14,76 @@ if (navigator.storage && navigator.storage.persist) {
   }).catch(() => {});
 }
 
+/** ============================================================================
+ * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
+ * ============================================================================ */
+const APP_VERSION = 'v7';
+const debugLog = [];
+
+function dlog(tag, msg, data) {
+  const line = {
+    time: new Date().toLocaleTimeString('vi-VN'),
+    tag,
+    msg: String(msg),
+    data: data === undefined ? '' : (() => {
+      try { return JSON.stringify(data); } catch (e) { return String(data); }
+    })()
+  };
+  debugLog.push(line);
+  if (debugLog.length > 300) debugLog.shift();
+  try { console.log(`[${line.tag}] ${line.msg}`, data ?? ''); } catch (e) {}
+  if (document.getElementById('debugPanel') && !document.getElementById('debugPanel').hidden) {
+    renderDebugPanel();
+  }
+}
+
+window.addEventListener('load', () => dlog('HE-THONG', `Mở app ${APP_VERSION}`, { online: navigator.onLine, standalone: window.matchMedia('(display-mode: standalone)').matches }));
+window.addEventListener('error', (e) => dlog('LOI', e.message, { file: e.filename, line: e.lineno }));
+window.addEventListener('unhandledrejection', (e) => dlog('LOI', 'Promise lỗi: ' + (e.reason && e.reason.message)));
+
+function debugText() {
+  const head = `App ${APP_VERSION} | ${navigator.userAgent}\nOnline: ${navigator.onLine}\n`;
+  return head + debugLog.map((l) => `${l.time} [${l.tag}] ${l.msg}${l.data ? ' ' + l.data : ''}`).join('\n');
+}
+
+function renderDebugPanel() {
+  const body = document.getElementById('debugBody');
+  if (!body) return;
+  body.textContent = debugText();
+  body.scrollTop = body.scrollHeight;
+}
+
+function openDebugPanel() {
+  const p = document.getElementById('debugPanel');
+  p.hidden = false;
+  renderDebugPanel();
+}
+
+function closeDebugPanel() {
+  document.getElementById('debugPanel').hidden = true;
+}
+
+async function copyDebugLog() {
+  const text = debugText();
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Đã chép nhật ký, dán vào chat để gửi Javis');
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast('Đã chép nhật ký');
+  }
+}
+
+function clearDebugLog() {
+  debugLog.length = 0;
+  dlog('HE-THONG', 'Đã xóa nhật ký');
+}
+
 function showToast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -68,6 +138,16 @@ async function dbPut(store, val) {
     tx.objectStore(store).put(val);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function dbDelete(store, key) {
+  const db = await openDB();
+  return new Promise((resolve) => {
+    const tx = db.transaction(store, 'readwrite');
+    tx.objectStore(store).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
   });
 }
 
@@ -313,7 +393,7 @@ async function renderApp() {
     bodyHtml += `<td class="row-num-cell" onclick="selectRow(${r})">
       <div class="row-tools">
         <span>${r + 1}</span>
-        ${hasPhoto ? '<span title="Dòng này đã có ảnh">🖼️</span>' : ''}
+        ${hasPhoto ? `<button class="mini-icon-btn" title="Xem lại ảnh dòng này" onclick="event.stopPropagation(); openPhotoViewer('${activeSheetName.replace(/'/g, "\\'")}', ${r})">🖼️</button>` : ''}
         <button class="mini-icon-btn" title="Cập nhật GPS hiện tại cho dòng này" onclick="event.stopPropagation(); updateRowGps(${r})">📍</button>
       </div>
     </td>`;
@@ -522,6 +602,7 @@ if ('geolocation' in navigator) {
     },
     (err) => {
       gpsLastError = err.message;
+      dlog('GPS', `Lỗi định vị: ${err.message} (code ${err.code})`);
       renderGpsBanner();
     },
     { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
@@ -609,12 +690,91 @@ document.getElementById('cameraInput').addEventListener('change', async (e) => {
 
   const rowEl = document.querySelector(`#gridBody tr[data-r="${targetRow}"]`);
   if (rowEl) rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  dlog('ANH', `Lưu ảnh dòng ${targetRow + 1}`, {
+    kich_thuoc_KB: Math.round(file.size / 1024),
+    toa_do: hasGps ? `${frozenGps.lat},${frozenGps.long} ±${frozenGps.acc}m` : 'KHÔNG CÓ'
+  });
+
   if (hasGps) {
     showToast(`Đã lưu ảnh & tọa độ (±${frozenGps.acc}m) vào dòng #${targetRow + 1}!`);
   } else {
     showToast(`Đã lưu ảnh vào dòng #${targetRow + 1} nhưng CHƯA CÓ TỌA ĐỘ - cần bấm lấy lại GPS!`);
   }
+
+  // Mở xem ngay để kiểm tra ảnh có rõ không
+  await openPhotoViewer(activeSheetName, targetRow);
 });
+
+/** ----------------------------------------------------------------------------
+ * XEM LẠI ẢNH ĐÃ CHỤP CỦA TỪNG DÒNG
+ * -------------------------------------------------------------------------- */
+let viewerUrl = null;
+let viewerTarget = null;
+
+async function openPhotoViewer(sheet, row) {
+  const rec = await dbGet('photos', `${sheet}::${row}`);
+  if (!rec) {
+    showToast(`Dòng #${row + 1} chưa có ảnh`);
+    return;
+  }
+
+  if (viewerUrl) URL.revokeObjectURL(viewerUrl);
+  viewerUrl = URL.createObjectURL(rec.blob);
+  viewerTarget = { sheet, row };
+
+  const ws = workbook.Sheets[sheet];
+  const { latCol, longCol, headerRow } = ensureLatLongColumns(ws);
+  const { accCol } = ensureMetaColumns(ws, headerRow);
+  const get = (c) => {
+    const cell = ws[XLSX.utils.encode_cell({ r: row, c })];
+    return cell ? (cell.w ?? cell.v) : null;
+  };
+  const lat = get(latCol);
+  const long = get(longCol);
+  const acc = rec.acc != null ? rec.acc : get(accCol);
+
+  document.getElementById('viewerImg').src = viewerUrl;
+  document.getElementById('viewerTitle').textContent = `Ảnh dòng #${row + 1}`;
+  document.getElementById('viewerInfo').innerHTML = [
+    lat != null && long != null ? `📍 ${lat}, ${long}` : '📍 <b style="color:#fca5a5">Chưa có tọa độ</b>',
+    acc != null ? `🎯 Sai số ±${acc}m` : '',
+    `🕒 ${rec.time || ''}`,
+    `💾 ${Math.round((rec.blob.size || 0) / 1024)} KB`
+  ].filter(Boolean).join(' &nbsp;·&nbsp; ');
+
+  document.getElementById('photoViewer').hidden = false;
+}
+
+function closePhotoViewer() {
+  document.getElementById('photoViewer').hidden = true;
+  document.getElementById('viewerImg').src = '';
+  if (viewerUrl) {
+    URL.revokeObjectURL(viewerUrl);
+    viewerUrl = null;
+  }
+}
+
+function retakePhoto() {
+  if (!viewerTarget) return;
+  const { row } = viewerTarget;
+  closePhotoViewer();
+  selectRow(row);
+  if (!confirmGpsBeforeCapture()) return;
+  captureMode = 'selected';
+  frozenGps = { ...liveGps };
+  document.getElementById('cameraInput').click();
+}
+
+async function deletePhoto() {
+  if (!viewerTarget) return;
+  const { sheet, row } = viewerTarget;
+  if (!confirm(`Xóa ảnh của dòng #${row + 1}? Tọa độ trong bảng vẫn giữ nguyên.`)) return;
+  await dbDelete('photos', `${sheet}::${row}`);
+  dlog('ANH', `Xóa ảnh dòng ${row + 1}`);
+  closePhotoViewer();
+  await renderApp();
+  showToast(`Đã xóa ảnh dòng #${row + 1}`);
+}
 
 async function updateRowGps(r) {
   if (liveGps.lat === null) {
@@ -801,11 +961,12 @@ function parseVoiceCommand(spoken) {
   else return null; // không phải câu ra lệnh, điền thẳng vào ô đang chọn
 
   const rowKeyIdx = norm.indexOf('dong', i);
-  if (rowKeyIdx === -1) return { type: 'unclear' };
+  if (rowKeyIdx === -1) return { type: 'unclear', reason: 'không nghe thấy chữ "dòng"' };
 
   const num = parseViNumber(norm.slice(rowKeyIdx + 1));
-  if (!num) return { type: 'unclear' };
+  if (!num) return { type: 'unclear', reason: 'không đọc được số dòng' };
 
+  // Kiểu 1: "sửa <tên cột> dòng <số> là <nội dung>"
   const colTokens = [];
   for (let k = i; k < rowKeyIdx; k++) {
     if (VOICE_FILLERS.includes(norm[k])) continue;
@@ -813,6 +974,23 @@ function parseVoiceCommand(spoken) {
   }
 
   let v = rowKeyIdx + 1 + num.used;
+
+  // Kiểu 2: "sửa dòng <số> <tên cột> là <nội dung>" - tên cột đứng sau số dòng
+  if (!colTokens.length) {
+    let connIdx = -1;
+    for (let k = v; k < norm.length; k++) {
+      if (VOICE_CONNECTORS.includes(norm[k])) { connIdx = k; break; }
+    }
+    if (connIdx === -1) {
+      return { type: 'unclear', reason: 'thiếu tên cột, hoặc thiếu chữ "là" trước nội dung' };
+    }
+    for (let k = v; k < connIdx; k++) {
+      if (VOICE_FILLERS.includes(norm[k])) continue;
+      colTokens.push(rawTokens[k]);
+    }
+    v = connIdx;
+  }
+
   while (v < rawTokens.length && VOICE_CONNECTORS.includes(norm[v])) v++;
 
   return {
@@ -829,6 +1007,13 @@ async function applyVoiceSetCommand(cmd) {
 
   const c = findColumnByName(ws, headerRow, cmd.colName);
   if (c === -1) {
+    const range0 = XLSX.utils.decode_range(ws['!ref']);
+    const allHeaders = [];
+    for (let k = range0.s.c; k <= range0.e.c; k++) {
+      const hc = ws[XLSX.utils.encode_cell({ r: headerRow, c: k })];
+      if (hc && hc.v != null) allHeaders.push(String(hc.v));
+    }
+    dlog('GIONG-NOI', `Không khớp cột "${cmd.colName}"`, { headerRow, cotCo: allHeaders });
     showToast(`Không tìm thấy cột "${cmd.colName}" trong bảng`);
     return;
   }
@@ -880,6 +1065,7 @@ if (SpeechRecognition) {
   recognition.onresult = async (event) => {
     const spoken = event.results[0][0].transcript.trim().replace(/\.$/, '');
     const lower = spoken.toLowerCase();
+    dlog('GIONG-NOI', `Nghe được: "${spoken}"`);
 
     // 1. Ra lệnh thêm cột mới bằng giọng nói: "Thêm cột ..."
     if (lower.startsWith('thêm cột ')) {
@@ -892,12 +1078,13 @@ if (SpeechRecognition) {
 
     // 2. Câu ra lệnh: "sửa <tên cột> dòng <số> là <nội dung>"
     const cmd = parseVoiceCommand(spoken);
+    dlog('GIONG-NOI', 'Phân tích lệnh', cmd);
     if (cmd && cmd.type === 'set') {
       await applyVoiceSetCommand(cmd);
       return;
     }
     if (cmd && cmd.type === 'unclear') {
-      showToast(`Chưa hiểu: "${spoken}". Nói theo mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
+      showToast(`Chưa hiểu (${cmd.reason}). Mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
       return;
     }
 
@@ -915,8 +1102,17 @@ if (SpeechRecognition) {
   };
 
   recognition.onerror = (e) => {
-    if (e.error === 'network') showToast('Mất mạng & máy chưa tải gói giọng nói Offline!');
-    else if (e.error !== 'aborted') showToast(`Lỗi mic: ${e.error}`);
+    dlog('MIC', `Lỗi: ${e.error}`);
+    if (e.error === 'network') {
+      showToast('Mất mạng & máy chưa tải gói giọng nói Offline!');
+    } else if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+      micDenied = true;
+      showMicHelp();
+    } else if (e.error === 'no-speech') {
+      showToast('Không nghe thấy gì, bạn nói lại gần mic hơn nhé');
+    } else if (e.error !== 'aborted') {
+      showToast(`Lỗi mic: ${e.error}`);
+    }
   };
 
   recognition.onend = () => {
@@ -945,10 +1141,50 @@ window.addEventListener('online', refreshVoiceButton);
 window.addEventListener('offline', refreshVoiceButton);
 refreshVoiceButton();
 
-document.getElementById('btnVoiceInput').addEventListener('click', () => {
+let micDenied = false;
+
+function showMicHelp() {
+  alert(
+    'Trình duyệt đang CHẶN micro của trang này.\n\n' +
+    'Cách mở lại trên điện thoại Android:\n' +
+    '1. Bấm biểu tượng ổ khóa 🔒 bên trái địa chỉ web (nếu mở từ icon ngoài màn hình chính thì bấm dấu ba chấm, chọn Thông tin trang).\n' +
+    '2. Chọn Quyền, bật Micro.\n' +
+    '3. Tải lại trang rồi bấm Nói lại.\n\n' +
+    'Nếu vẫn chặn: vào Cài đặt điện thoại > Ứng dụng > Chrome > Quyền > Micro, chọn Cho phép.'
+  );
+}
+
+/** Xin quyền micro rõ ràng trước, để Android hiện hộp thoại thay vì chặn thẳng */
+async function ensureMicPermission() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((t) => t.stop());
+    micDenied = false;
+    dlog('MIC', 'Đã có quyền micro');
+    return true;
+  } catch (e) {
+    micDenied = true;
+    dlog('MIC', `Bị từ chối quyền: ${e.name} - ${e.message}`);
+    showMicHelp();
+    return false;
+  }
+}
+
+document.getElementById('btnVoiceInput').addEventListener('click', async () => {
   if (!recognition) return alert('Trình duyệt không hỗ trợ giọng nói!');
   if (!navigator.onLine) return showToast('Mất mạng: chức năng Nói cần Internet, hãy gõ tay.');
-  isListening ? recognition.stop() : recognition.start();
+  if (isListening) return recognition.stop();
+
+  const ok = await ensureMicPermission();
+  if (!ok) return;
+
+  try {
+    recognition.start();
+  } catch (e) {
+    dlog('MIC', `Không khởi động được: ${e.message}`);
+    showToast('Không bật được mic, thử tải lại trang');
+  }
 });
 
 /** ============================================================================

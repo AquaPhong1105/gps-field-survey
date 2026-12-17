@@ -19,6 +19,7 @@
       <span id="gpsText">Đang dò vệ tinh GPS...</span>
     </div>
     <div id="fileBadge" class="stats-badge">Mẫu Biểu 6</div>
+    <button id="btnDebug" class="stats-badge" title="Xem nhật ký gỡ lỗi" onclick="openDebugPanel()">🐞</button>
   </header>
 
   <!-- Thanh tác vụ chính -->
@@ -69,6 +70,39 @@
     <button id="btnExportZip" class="btn btn-dark">🗜️ Tải ảnh (.zip)</button>
     <button id="btnResetSession" class="btn btn-danger-outline" title="Làm mới về mẫu mặc định">🗑️</button>
   </footer>
+
+  <!-- Xem lại ảnh đã chụp của 1 dòng -->
+  <div id="photoViewer" class="overlay" hidden>
+    <div class="overlay-box">
+      <div class="overlay-head">
+        <strong id="viewerTitle">Ảnh</strong>
+        <button class="overlay-close" onclick="closePhotoViewer()">✕</button>
+      </div>
+      <img id="viewerImg" class="viewer-img" alt="Ảnh đã chụp" />
+      <div id="viewerInfo" class="viewer-info"></div>
+      <div class="overlay-actions">
+        <button class="btn btn-warning" onclick="retakePhoto()">📷 Chụp lại</button>
+        <button class="btn btn-danger-outline" onclick="deletePhoto()">🗑️ Xóa ảnh</button>
+        <button class="btn btn-outline" onclick="closePhotoViewer()">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Nhật ký gỡ lỗi -->
+  <div id="debugPanel" class="overlay" hidden>
+    <div class="overlay-box">
+      <div class="overlay-head">
+        <strong>🐞 Nhật ký gỡ lỗi</strong>
+        <button class="overlay-close" onclick="closeDebugPanel()">✕</button>
+      </div>
+      <pre id="debugBody" class="debug-body"></pre>
+      <div class="overlay-actions">
+        <button class="btn btn-success" onclick="copyDebugLog()">📋 Chép nhật ký</button>
+        <button class="btn btn-danger-outline" onclick="clearDebugLog()">Xóa</button>
+        <button class="btn btn-outline" onclick="closeDebugPanel()">Đóng</button>
+      </div>
+    </div>
+  </div>
 
   <canvas id="stampCanvas" hidden></canvas>
   <div id="toast" class="toast"></div>
