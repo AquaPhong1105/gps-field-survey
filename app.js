@@ -409,18 +409,23 @@ function onCellFocus(el, r, c, headerRow) {
   renderChipsForHeader(colHeader, el.innerText.trim());
 }
 
+/** Ghi giá trị vào 1 ô, tự nhận biết số hay chữ */
+function writeCellValue(ws, r, c, raw) {
+  const addr = XLSX.utils.encode_cell({ r, c });
+  const text = String(raw);
+  const numVal = Number(text.replace(',', '.'));
+  if (text.trim() !== '' && !isNaN(numVal) && !/^0\d+/.test(text.trim())) {
+    ws[addr] = { t: 'n', v: numVal };
+  } else {
+    ws[addr] = { t: 's', v: text };
+  }
+}
+
 let editTimer = null;
 function onCellEdit(el, r, c) {
   const ws = workbook.Sheets[activeSheetName];
-  const addr = XLSX.utils.encode_cell({ r, c });
   const raw = el.innerText;
-
-  const numVal = Number(raw.replace(',', '.'));
-  if (raw.trim() !== '' && !isNaN(numVal) && !/^0\d+/.test(raw.trim())) {
-    ws[addr] = { t: 'n', v: numVal };
-  } else {
-    ws[addr] = { t: 's', v: raw };
-  }
+  writeCellValue(ws, r, c, raw);
 
   if (activeCellInfo) renderChipsForHeader(activeCellInfo.colHeader, raw.trim());
   clearTimeout(editTimer);
@@ -726,6 +731,135 @@ function normalizeVietnameseSpoken(rawText, colHeader = '') {
   return text;
 }
 
+/** ----------------------------------------------------------------------------
+ * HIỂU CÂU LỆNH GIỌNG NÓI
+ * Mẫu: "sửa <tên cột> dòng <số> là <nội dung>"
+ * Ví dụ: "sửa địa chỉ lắp đặt dòng 3 là 119 Hào Khê"
+ * -------------------------------------------------------------------------- */
+function normVi(s) {
+  return String(s)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+const VI_UNITS = { khong: 0, mot: 1, hai: 2, ba: 3, bon: 4, tu: 4, nam: 5, lam: 5, sau: 6, bay: 7, tam: 8, chin: 9 };
+
+/** Đọc số từ chuỗi token đã chuẩn hóa: "3", "ba", "mười hai", "hai mươi mốt" */
+function parseViNumber(tokens) {
+  if (!tokens.length) return null;
+  const t0 = tokens[0];
+  if (/^\d+$/.test(t0)) return { value: Number(t0), used: 1 };
+  if (t0 === 'muoi') {
+    const u = tokens[1];
+    if (u && VI_UNITS[u] !== undefined) return { value: 10 + VI_UNITS[u], used: 2 };
+    return { value: 10, used: 1 };
+  }
+  if (VI_UNITS[t0] !== undefined) {
+    if (tokens[1] === 'muoi') {
+      const u = tokens[2];
+      if (u && VI_UNITS[u] !== undefined) return { value: VI_UNITS[t0] * 10 + VI_UNITS[u], used: 3 };
+      return { value: VI_UNITS[t0] * 10, used: 2 };
+    }
+    return { value: VI_UNITS[t0], used: 1 };
+  }
+  return null;
+}
+
+/** Tìm cột theo tên đọc được, bỏ qua dấu và chữ hoa thường */
+function findColumnByName(ws, headerRow, name) {
+  const target = normVi(name);
+  if (!target) return -1;
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  let partial = -1;
+  for (let c = range.s.c; c <= range.e.c; c++) {
+    const cell = ws[XLSX.utils.encode_cell({ r: headerRow, c })];
+    if (!cell || cell.v == null) continue;
+    const h = normVi(cell.v);
+    if (!h) continue;
+    if (h === target) return c;
+    if (partial === -1 && (h.startsWith(target) || target.startsWith(h) || h.includes(target))) partial = c;
+  }
+  return partial;
+}
+
+const VOICE_VERBS = ['sua', 'dien', 'nhap', 'ghi', 'dat', 'doi'];
+const VOICE_FILLERS = ['cua', 'o', 'cot', 'vao', 'cho', 'tai', 'muc', 'phan', 'thong', 'tin', 'cai'];
+// "sao", "xa", "là" đều là cách máy nghe nhầm chữ "là"
+const VOICE_CONNECTORS = ['la', 'sao', 'xa', 'thanh', 'bang', 'voi', 'thi', 'ra'];
+
+function parseVoiceCommand(spoken) {
+  const rawTokens = spoken.split(/\s+/).filter(Boolean);
+  const norm = rawTokens.map(normVi);
+  if (!norm.length) return null;
+
+  let i = 0;
+  if (norm[0] === 'cap' && norm[1] === 'nhat') i = 2;
+  else if (VOICE_VERBS.includes(norm[0])) i = 1;
+  else return null; // không phải câu ra lệnh, điền thẳng vào ô đang chọn
+
+  const rowKeyIdx = norm.indexOf('dong', i);
+  if (rowKeyIdx === -1) return { type: 'unclear' };
+
+  const num = parseViNumber(norm.slice(rowKeyIdx + 1));
+  if (!num) return { type: 'unclear' };
+
+  const colTokens = [];
+  for (let k = i; k < rowKeyIdx; k++) {
+    if (VOICE_FILLERS.includes(norm[k])) continue;
+    colTokens.push(rawTokens[k]);
+  }
+
+  let v = rowKeyIdx + 1 + num.used;
+  while (v < rawTokens.length && VOICE_CONNECTORS.includes(norm[v])) v++;
+
+  return {
+    type: 'set',
+    colName: colTokens.join(' ').trim(),
+    row: num.value,
+    value: rawTokens.slice(v).join(' ').trim()
+  };
+}
+
+async function applyVoiceSetCommand(cmd) {
+  const ws = workbook.Sheets[activeSheetName];
+  const { headerRow } = ensureLatLongColumns(ws);
+
+  const c = findColumnByName(ws, headerRow, cmd.colName);
+  if (c === -1) {
+    showToast(`Không tìm thấy cột "${cmd.colName}" trong bảng`);
+    return;
+  }
+
+  const r = cmd.row - 1;
+  const range = XLSX.utils.decode_range(ws['!ref']);
+  if (r <= headerRow || r > range.e.r) {
+    showToast(`Dòng ${cmd.row} không có dữ liệu để sửa`);
+    return;
+  }
+
+  const colHeader = getColumnHeaderName(ws, c, headerRow);
+  const finalVal = normalizeVietnameseSpoken(cmd.value, colHeader);
+  if (!finalVal) {
+    showToast(`Nghe được lệnh sửa "${colHeader}" dòng ${cmd.row} nhưng chưa có nội dung`);
+    return;
+  }
+
+  writeCellValue(ws, r, c, finalVal);
+  await persistWorkbook();
+  await renderApp();
+  selectRow(r);
+
+  const el = document.querySelector(`#gridBody .excel-cell[data-r="${r}"][data-c="${c}"]`);
+  if (el) {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    onCellFocus(el, r, c, headerRow);
+  }
+  showToast(`🎙️ ${colHeader} dòng ${cmd.row}: "${finalVal}"`);
+}
+
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recognition = null;
 let isListening = false;
@@ -756,7 +890,18 @@ if (SpeechRecognition) {
       return;
     }
 
-    // 2. Điền vào ô đang chọn (tự động chuẩn hóa số/ký hiệu)
+    // 2. Câu ra lệnh: "sửa <tên cột> dòng <số> là <nội dung>"
+    const cmd = parseVoiceCommand(spoken);
+    if (cmd && cmd.type === 'set') {
+      await applyVoiceSetCommand(cmd);
+      return;
+    }
+    if (cmd && cmd.type === 'unclear') {
+      showToast(`Chưa hiểu: "${spoken}". Nói theo mẫu: sửa <tên cột> dòng <số> là <nội dung>`);
+      return;
+    }
+
+    // 3. Không phải câu lệnh: điền thẳng vào ô đang chọn
     if (activeCellInfo) {
       const { r, c, el, colHeader } = activeCellInfo;
       const finalVal = normalizeVietnameseSpoken(spoken, colHeader);
