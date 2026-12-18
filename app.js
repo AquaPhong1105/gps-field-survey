@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v12';
+const APP_VERSION = 'v13';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -378,7 +378,12 @@ async function renderApp() {
   for (let c = 0; c <= range.e.c; c++) {
     const colLetter = XLSX.utils.encode_col(c);
     const isGps = c === latCol || c === longCol;
-    headHtml += `<th class="${isGps ? 'gps-col-head' : ''}">${colLetter}${isGps ? (c === latCol ? ' (Lat)' : ' (Long)') : ''}</th>`;
+    headHtml += `<th class="${isGps ? 'gps-col-head' : ''}">
+      <div class="col-head-box">
+        <span>${colLetter}${isGps ? (c === latCol ? ' (Lat)' : ' (Long)') : ''}</span>
+        <button class="mini-icon-btn col-del-btn" title="Xóa hẳn cột này" onclick="deleteColAt(${c})">🗑️</button>
+      </div>
+    </th>`;
   }
   headHtml += '</tr>';
   thead.innerHTML = headHtml;
@@ -395,6 +400,7 @@ async function renderApp() {
         <span>${r + 1}</span>
         ${hasPhoto ? `<button class="mini-icon-btn" title="Xem lại ảnh dòng này" onclick="event.stopPropagation(); openPhotoViewer('${activeSheetName.replace(/'/g, "\\'")}', ${r})">🖼️</button>` : ''}
         <button class="mini-icon-btn" title="Cập nhật GPS hiện tại cho dòng này" onclick="event.stopPropagation(); updateRowGps(${r})">📍</button>
+        <button class="mini-icon-btn" title="Xóa hẳn dòng này" onclick="event.stopPropagation(); deleteRowAt(${r})">🗑️</button>
       </div>
     </td>`;
 
@@ -816,6 +822,142 @@ document.getElementById('btnAddCol').addEventListener('click', async () => {
   if (!colName || !colName.trim()) return;
   await addNewColumnToSheet(colName);
 });
+
+/** ============================================================================
+ * 6b. XÓA DÒNG / XÓA CỘT THỦ CÔNG
+ * ============================================================================ */
+function sheetRangeOf(ws) {
+  return XLSX.utils.decode_range(ws['!ref'] || 'A1:A1');
+}
+
+/** Dồn ô, gộp ô, bề rộng cột sau khi bỏ 1 dòng hoặc 1 cột (-1 = không bỏ) */
+function shiftSheetCells(ws, { delRow = -1, delCol = -1 }) {
+  const range = sheetRangeOf(ws);
+  const moved = {};
+
+  for (let r = range.s.r; r <= range.e.r; r++) {
+    if (r === delRow) continue;
+    const nr = delRow >= 0 && r > delRow ? r - 1 : r;
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      if (c === delCol) continue;
+      const nc = delCol >= 0 && c > delCol ? c - 1 : c;
+      const cell = ws[XLSX.utils.encode_cell({ r, c })];
+      if (cell) moved[XLSX.utils.encode_cell({ r: nr, c: nc })] = cell;
+    }
+  }
+
+  Object.keys(ws).forEach((k) => {
+    if (!k.startsWith('!')) delete ws[k];
+  });
+  Object.assign(ws, moved);
+
+  const kept = [];
+  (ws['!merges'] || []).forEach((src) => {
+    const m = { s: { ...src.s }, e: { ...src.e } };
+    if (delRow >= 0) {
+      if (delRow < m.s.r) {
+        m.s.r--;
+        m.e.r--;
+      } else if (delRow <= m.e.r) {
+        m.e.r--;
+      }
+    }
+    if (delCol >= 0) {
+      if (delCol < m.s.c) {
+        m.s.c--;
+        m.e.c--;
+      } else if (delCol <= m.e.c) {
+        m.e.c--;
+      }
+    }
+    const valid = m.e.r >= m.s.r && m.e.c >= m.s.c && (m.e.r > m.s.r || m.e.c > m.s.c);
+    if (valid) kept.push(m);
+  });
+  ws['!merges'] = kept;
+
+  if (delCol >= 0 && Array.isArray(ws['!cols']) && ws['!cols'].length > delCol) ws['!cols'].splice(delCol, 1);
+  if (delRow >= 0 && Array.isArray(ws['!rows']) && ws['!rows'].length > delRow) ws['!rows'].splice(delRow, 1);
+
+  if (delRow >= 0) range.e.r = Math.max(range.s.r, range.e.r - 1);
+  if (delCol >= 0) range.e.c = Math.max(range.s.c, range.e.c - 1);
+  ws['!ref'] = XLSX.utils.encode_range(range);
+}
+
+/** Ảnh gắn theo số dòng, xóa dòng thì phải đánh số lại cho khỏi lệch */
+async function reindexPhotosAfterRowDelete(sheet, delRow) {
+  const all = await dbGetAll('photos');
+  const rowOf = (p) => (typeof p.row === 'number' ? p.row : Number(String(p.id).split('::')[1]));
+  const mine = all.filter((p) => String(p.id).startsWith(`${sheet}::`));
+
+  await dbDelete('photos', `${sheet}::${delRow}`);
+
+  const below = mine.filter((p) => rowOf(p) > delRow).sort((a, b) => rowOf(a) - rowOf(b));
+  for (const p of below) {
+    const old = rowOf(p);
+    await dbDelete('photos', `${sheet}::${old}`);
+    await dbPut('photos', { ...p, id: `${sheet}::${old - 1}`, row: old - 1 });
+  }
+  dlog('BANG', `Đánh số lại ${below.length} ảnh sau khi xóa dòng ${delRow + 1}`, { sheet });
+}
+
+function resetSelectionAfterStructureChange() {
+  selectedRowIdx = null;
+  activeCellInfo = null;
+  const btn = document.getElementById('btnCaptureSelected');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '📷 Gắn dòng chọn';
+  }
+  const label = document.getElementById('activeCellLabel');
+  if (label) label.textContent = 'Chưa chọn ô';
+}
+
+async function deleteRowAt(r) {
+  const ws = workbook && workbook.Sheets[activeSheetName];
+  if (!ws || !ws['!ref']) return;
+
+  const { headerRow } = ensureLatLongColumns(ws);
+  const hasPhoto = photoKeys.has(`${activeSheetName}::${r}`);
+
+  let msg =
+    r <= headerRow
+      ? `Dòng #${r + 1} đang là dòng tiêu đề / tên cột của bảng.\nXóa đi sẽ làm hỏng cấu trúc bảng và app không còn nhận ra tên cột.\n\nVẪN XÓA?`
+      : `Xóa hẳn dòng #${r + 1}?\n\nCác dòng bên dưới sẽ dồn lên, không hoàn tác được.`;
+  if (hasPhoto) msg += '\n\nẢnh đã chụp của dòng này cũng bị xóa luôn.';
+  if (!confirm(msg)) return;
+
+  shiftSheetCells(ws, { delRow: r });
+  await reindexPhotosAfterRowDelete(activeSheetName, r);
+  resetSelectionAfterStructureChange();
+  dlog('BANG', `Xóa dòng ${r + 1}`, { sheet: activeSheetName, headerRow });
+
+  await persistWorkbook();
+  await renderApp();
+  showToast(`Đã xóa dòng #${r + 1}`);
+}
+
+async function deleteColAt(c) {
+  const ws = workbook && workbook.Sheets[activeSheetName];
+  if (!ws || !ws['!ref']) return;
+
+  const { headerRow, latCol, longCol } = ensureLatLongColumns(ws);
+  const name = getColumnHeaderName(ws, c, headerRow);
+  const letter = XLSX.utils.encode_col(c);
+
+  let msg = `Xóa hẳn cột ${letter} - "${name}"?\n\nToàn bộ dữ liệu trong cột này sẽ mất, các cột bên phải dồn sang trái. Không hoàn tác được.`;
+  if (c === latCol || c === longCol) {
+    msg += '\n\nĐây là cột tọa độ GPS. Xóa xong app sẽ tự tạo lại cột trống để còn chỗ ghi tọa độ.';
+  }
+  if (!confirm(msg)) return;
+
+  shiftSheetCells(ws, { delCol: c });
+  resetSelectionAfterStructureChange();
+  dlog('BANG', `Xóa cột ${letter} (${name})`, { sheet: activeSheetName });
+
+  await persistWorkbook();
+  await renderApp();
+  showToast(`Đã xóa cột "${name}"`);
+}
 
 /** ============================================================================
  * 7. THANH CHỌN NHANH (QUICK CHIPS) & GIỌNG NÓI THÔNG MINH (VI-VN)
