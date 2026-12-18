@@ -50,7 +50,7 @@
       </div>
     </div>
     <div id="chipList" class="chip-list">
-      <span class="chip-hint">Chạm vào 1 ô bất kỳ trên bảng để nhập chữ, chọn nhanh, bấm 🎙️ Nói hoặc 🤖 Nói AI. Máy sẽ hiện lệnh để bạn xác nhận trước khi sửa (giữ lâu nút AI để đổi khóa). Xóa 1 dòng: bấm 🗑️ ở đầu dòng. Xóa 1 cột: bấm 🗑️ ở ô tiêu đề cột trên cùng</span>
+      <span class="chip-hint">Chạm vào 1 ô bất kỳ trên bảng để nhập chữ, chọn nhanh, bấm 🎙️ Nói hoặc 🤖 Nói AI. Máy sẽ hiện lệnh để bạn xác nhận trước khi sửa (giữ lâu nút AI để đổi khóa). Xóa 1 dòng: bấm 🗑️ ở đầu dòng. Xóa 1 cột: bấm 🗑️ ở ô tiêu đề cột trên cùng. Lỡ tay thì bấm ↩️ Hoàn tác ở thanh dưới cùng (hoặc Ctrl+Z trên máy tính)</span>
     </div>
   </section>
 
@@ -69,6 +69,7 @@
   <footer class="bottom-bar">
     <button id="btnExportExcel" class="btn btn-success">📊 Xuất Excel (.xlsx)</button>
     <button id="btnExportZip" class="btn btn-dark">🗜️ Tải ảnh (.zip)</button>
+    <button id="btnUndo" class="btn btn-outline" disabled title="Chưa có thao tác nào để hoàn tác" onclick="doUndo()">↩️ Hoàn tác</button>
     <button id="btnResetSession" class="btn btn-danger-outline" title="Làm mới về mẫu mặc định">🗑️</button>
   </footer>
 

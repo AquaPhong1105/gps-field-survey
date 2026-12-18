@@ -17,7 +17,7 @@ if (navigator.storage && navigator.storage.persist) {
 /** ============================================================================
  * 1b. NHẬT KÝ GỠ LỖI (xem bằng nút 🐞 trên thanh tiêu đề)
  * ============================================================================ */
-const APP_VERSION = 'v13';
+const APP_VERSION = 'v14';
 const debugLog = [];
 
 function dlog(tag, msg, data) {
@@ -207,11 +207,9 @@ function createDefaultWorkbook() {
   return wb;
 }
 
-async function persistWorkbook() {
-  if (!workbook) return;
-  let buffer;
+function workbookBuffer() {
   try {
-    buffer = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
+    return XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
   } catch (err) {
     workbook.SheetNames.forEach((name) => {
       const s = workbook.Sheets[name];
@@ -219,9 +217,93 @@ async function persistWorkbook() {
         if (!k.startsWith('!') && s[k] && s[k].f) delete s[k].f;
       });
     });
-    buffer = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
+    return XLSX.write(workbook, { type: 'array', bookType: 'xlsx' });
   }
+}
+
+async function persistWorkbook() {
+  if (!workbook) return;
+  const buffer = workbookBuffer();
   await dbPut('state', { key: 'workbookData', buffer, activeSheetName, fileName });
+}
+
+/** ============================================================================
+ * 3b. HOÀN TÁC (UNDO) - chụp lại trạng thái bảng trước mỗi thao tác nguy hiểm
+ * ============================================================================ */
+const UNDO_LIMIT = 10;
+let undoStack = [];
+
+/**
+ * @param label mô tả việc vừa làm, hiện trên nút và trong thông báo
+ * @param opts.photoUndo hàm trả ảnh về đúng chỗ cũ (xóa dòng, xóa ảnh)
+ * @param opts.photos chụp nguyên danh sách ảnh (nạp file mới, làm mới phiên)
+ */
+function pushUndo(label, opts = {}) {
+  if (!workbook) return;
+  try {
+    undoStack.push({
+      label,
+      buffer: workbookBuffer(),
+      sheet: activeSheetName,
+      fileName,
+      at: Date.now(),
+      photoUndo: opts.photoUndo || null,
+      photos: opts.photos || null
+    });
+    if (undoStack.length > UNDO_LIMIT) undoStack.shift();
+    refreshUndoButton();
+    dlog('HOAN-TAC', `Đã lưu mốc trước khi ${label}`, { conLai: undoStack.length });
+  } catch (err) {
+    dlog('HOAN-TAC', `Không chụp được trạng thái trước khi ${label}`, { err: String(err) });
+  }
+}
+
+function refreshUndoButton() {
+  const btn = document.getElementById('btnUndo');
+  if (!btn) return;
+  const n = undoStack.length;
+  btn.disabled = n === 0;
+  btn.textContent = n ? `↩️ Hoàn tác (${n})` : '↩️ Hoàn tác';
+  btn.title = n ? `Hoàn tác: ${undoStack[n - 1].label}` : 'Chưa có thao tác nào để hoàn tác';
+}
+
+let undoBusy = false;
+async function doUndo() {
+  if (undoBusy) return;
+  const snap = undoStack.pop();
+  refreshUndoButton();
+  if (!snap) {
+    showToast('Không còn gì để hoàn tác');
+    return;
+  }
+
+  undoBusy = true;
+  const btn = document.getElementById('btnUndo');
+  if (btn) btn.disabled = true;
+  try {
+    workbook = XLSX.read(snap.buffer, { type: 'array', cellStyles: true });
+    activeSheetName = workbook.Sheets[snap.sheet] ? snap.sheet : getVisibleSheetNames(workbook)[0];
+    fileName = snap.fileName;
+    resetSelectionAfterStructureChange();
+
+    if (snap.photos) {
+      await dbClearPhotos();
+      for (const p of snap.photos) await dbPut('photos', p);
+    } else if (snap.photoUndo) {
+      await snap.photoUndo();
+    }
+
+    await persistWorkbook();
+    await renderApp();
+    dlog('HOAN-TAC', `Đã hoàn tác: ${snap.label}`);
+    showToast(`Đã hoàn tác: ${snap.label}`);
+  } catch (err) {
+    dlog('HOAN-TAC', `Hoàn tác thất bại: ${snap.label}`, { err: String(err) });
+    showToast('Hoàn tác thất bại, xem nhật ký 🐞');
+  } finally {
+    undoBusy = false;
+    refreshUndoButton();
+  }
 }
 
 function ensureLatLongColumns(ws) {
@@ -534,6 +616,8 @@ document.getElementById('excelInput').addEventListener('change', async (e) => {
   const wb = XLSX.read(buffer, { type: 'array', cellStyles: true });
   const visibleSheets = getVisibleSheetNames(wb);
 
+  pushUndo(`nạp file "${file.name}"`, { photos: await dbGetAll('photos') });
+
   workbook = wb;
   activeSheetName = visibleSheets[0];
   fileName = file.name;
@@ -775,6 +859,12 @@ async function deletePhoto() {
   if (!viewerTarget) return;
   const { sheet, row } = viewerTarget;
   if (!confirm(`Xóa ảnh của dòng #${row + 1}? Tọa độ trong bảng vẫn giữ nguyên.`)) return;
+  const rec = await dbGet('photos', `${sheet}::${row}`);
+  pushUndo(`xóa ảnh dòng #${row + 1}`, {
+    photoUndo: async () => {
+      if (rec) await dbPut('photos', rec);
+    }
+  });
   await dbDelete('photos', `${sheet}::${row}`);
   dlog('ANH', `Xóa ảnh dòng ${row + 1}`);
   closePhotoViewer();
@@ -926,6 +1016,27 @@ async function deleteRowAt(r) {
   if (hasPhoto) msg += '\n\nẢnh đã chụp của dòng này cũng bị xóa luôn.';
   if (!confirm(msg)) return;
 
+  const sheetAtDel = activeSheetName;
+  const delRec = hasPhoto ? await dbGet('photos', `${sheetAtDel}::${r}`) : null;
+  pushUndo(`xóa dòng #${r + 1}`, {
+    photoUndo: async () => {
+      const all = await dbGetAll('photos');
+      const rowOf = (p) => (typeof p.row === 'number' ? p.row : Number(String(p.id).split('::')[1]));
+      const rows = all
+        .filter((p) => String(p.id).startsWith(`${sheetAtDel}::`))
+        .map(rowOf)
+        .filter((x) => x >= r)
+        .sort((a, b) => b - a);
+      for (const old of rows) {
+        const rec = await dbGet('photos', `${sheetAtDel}::${old}`);
+        if (!rec) continue;
+        await dbDelete('photos', `${sheetAtDel}::${old}`);
+        await dbPut('photos', { ...rec, id: `${sheetAtDel}::${old + 1}`, row: old + 1 });
+      }
+      if (delRec) await dbPut('photos', delRec);
+    }
+  });
+
   shiftSheetCells(ws, { delRow: r });
   await reindexPhotosAfterRowDelete(activeSheetName, r);
   resetSelectionAfterStructureChange();
@@ -950,6 +1061,7 @@ async function deleteColAt(c) {
   }
   if (!confirm(msg)) return;
 
+  pushUndo(`xóa cột "${name}"`);
   shiftSheetCells(ws, { delCol: c });
   resetSelectionAfterStructureChange();
   dlog('BANG', `Xóa cột ${letter} (${name})`, { sheet: activeSheetName });
@@ -1205,6 +1317,7 @@ async function applyVoiceSetCommand(cmd) {
     return;
   }
 
+  pushUndo(`sửa ${colHeader} dòng ${cmd.row}`);
   writeCellValue(ws, r, c, finalVal);
   await persistWorkbook();
   await renderApp();
@@ -1285,7 +1398,7 @@ function micBoxThinking(text) {
   orb.classList.remove('listening', 'loud');
   orb.classList.add('thinking');
   micEl('micTitle').textContent = text || 'Đang xử lý...';
-  micEl('micHint').textContent = 'Chờ một chút nhé';
+  micEl('micHint').textContent = 'Chờ một chút nhé. Lâu quá thì bấm Hủy.';
   micEl('micStop').hidden = true;
   micLevelStop();
 }
@@ -1672,8 +1785,9 @@ micEl('micRetry').addEventListener('click', async () => {
 micEl('micCancel').addEventListener('click', async () => {
   const mode = micEl('micOverlay').dataset.mode;
   if (mode === 'ai') {
-    aiCancelled = true;
-    await stopAiRecording();
+    // Hủy = dọn sạch: dừng ghi, hủy cuộc gọi đang treo, trả nút về bình thường.
+    if (aiRecorder) aiCancelled = true;
+    aiHardReset('người dùng bấm Hủy');
   } else if (isListening && recognition) {
     try { recognition.abort(); } catch (e) { /* bỏ qua */ }
   }
@@ -1707,6 +1821,9 @@ let aiChunks = [];
 let aiStream = null;
 let aiBusy = false;
 let aiCancelled = false;
+let aiAutoStopTimer = null;  // hẹn giờ tự dừng: PHẢI xóa, nếu không nó giết lần ghi sau
+let aiAbort = null;          // để hủy cuộc gọi AI đang treo
+let aiStartedAt = 0;
 
 function getAiCfg() {
   let cfg = null;
@@ -1945,19 +2062,39 @@ async function askAiToTranscribe(base64) {
     'trả về "lenh": {"cot": <tên cột chép y hệt một phần tử trong danh sách trên>, "dong": <số nguyên>, "gia_tri": <nội dung cần điền>}.\n' +
     '- Nếu chỉ đọc nội dung, không ra lệnh, thì "lenh": null.\n' +
     '- Tên riêng, địa danh Việt Nam viết hoa đúng chính tả. Số nhà, số liệu viết bằng chữ số.\n' +
+    '- Chỉ chép lời nói MỘT LẦN, không lặp lại câu, không bịa thêm chữ.\n' +
     '- Không thêm lời giải thích nào ngoài JSON.';
 
-  const res = await fetch(
-    aiEndpoint(cfg),
-    {
+  const body = (jsonMode) => JSON.stringify({
+    contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'audio/wav', data: base64 } }] }],
+    generationConfig: jsonMode
+      ? { temperature: 0, maxOutputTokens: 512, responseMimeType: 'application/json' }
+      : { temperature: 0, maxOutputTokens: 512 }
+  });
+
+  aiAbort = new AbortController();
+  const killer = setTimeout(() => { if (aiAbort) aiAbort.abort(); }, 45000);
+  let res;
+  try {
+    res = await fetch(aiEndpoint(cfg), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'audio/wav', data: base64 } }] }],
-        generationConfig: { temperature: 0, responseMimeType: 'application/json' }
-      })
+      body: body(true),
+      signal: aiAbort.signal
+    });
+    // Vài cổng trung gian không nhận responseMimeType -> thử lại kiểu thường
+    if (res.status === 400) {
+      dlog('AI', 'Máy chủ từ chối chế độ JSON, thử lại kiểu thường');
+      res = await fetch(aiEndpoint(cfg), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body(false),
+        signal: aiAbort.signal
+      });
     }
-  );
+  } finally {
+    clearTimeout(killer);
+  }
   if (!res.ok) {
     const txt = await res.text();
     throw new Error(`AI trả lỗi ${res.status}: ${txt.slice(0, 200)}`);
@@ -1967,14 +2104,28 @@ async function askAiToTranscribe(base64) {
     && data.candidates[0].content.parts && data.candidates[0].content.parts[0]
     ? data.candidates[0].content.parts[0].text : '';
   dlog('AI', 'AI trả về', raw);
-  const cleaned = String(raw).replace(/^```(json)?/i, '').replace(/```$/, '').trim();
-  return JSON.parse(cleaned);
+  return parseAiJson(raw);
+}
+
+/** Bóc JSON ra khỏi câu trả lời, chịu được cả khi AI kèm lời giải thích hoặc ```json. */
+function parseAiJson(raw) {
+  let t = String(raw || '').trim();
+  t = t.replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/, '').trim();
+  try { return JSON.parse(t); } catch (e) { /* thử cách khác */ }
+  const i = t.indexOf('{');
+  const j = t.lastIndexOf('}');
+  if (i >= 0 && j > i) {
+    try { return JSON.parse(t.slice(i, j + 1)); } catch (e) { /* thử cách khác */ }
+  }
+  if (!t) throw new Error('AI không trả về gì (có thể đoạn ghi âm không có tiếng).');
+  dlog('AI', 'Không bóc được JSON, coi cả câu là lời nói', t.slice(0, 200));
+  return { nguyen_van: t.slice(0, 300), lenh: null };
 }
 
 function confirmAiResult(out) {
   const spoken = String((out && out.nguyen_van) || '').trim();
   const lenh = out && out.lenh;
-  const sayAgain = () => startAiVoice();
+  const sayAgain = () => aiRetryVoice();
 
   if (lenh && lenh.cot && lenh.dong) {
     const cmd = {
@@ -2020,10 +2171,27 @@ function confirmAiResult(out) {
 }
 
 async function stopAiRecording() {
+  if (aiAutoStopTimer) { clearTimeout(aiAutoStopTimer); aiAutoStopTimer = null; }
   if (!aiRecorder) return;
   const rec = aiRecorder;
   aiRecorder = null;
   try { rec.stop(); } catch (e) { dlog('AI', `Không dừng được máy ghi: ${e.message}`); }
+}
+
+/** Đưa toàn bộ phần Nói AI về trạng thái sạch: dùng khi Hủy, khi lỗi, khi treo. */
+function aiHardReset(why) {
+  dlog('AI', `Dọn trạng thái AI (${why || 'không rõ'})`);
+  if (aiAutoStopTimer) { clearTimeout(aiAutoStopTimer); aiAutoStopTimer = null; }
+  if (aiAbort) { try { aiAbort.abort(); } catch (e) { /* bỏ qua */ } aiAbort = null; }
+  if (aiRecorder) { try { aiRecorder.stop(); } catch (e) { /* bỏ qua */ } aiRecorder = null; }
+  if (aiStream) { try { aiStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* bỏ qua */ } aiStream = null; }
+  aiChunks = [];
+  aiCancelled = false;
+  aiBusy = false;
+  micLevelStop();
+  const btn = document.getElementById('btnAiVoice');
+  if (btn) { btn.disabled = false; btn.style.background = ''; btn.style.color = ''; }
+  refreshAiButton();
 }
 
 async function startAiRecording() {
@@ -2033,6 +2201,13 @@ async function startAiRecording() {
   }
   const ok = await ensureMicPermission();
   if (!ok) return;
+
+  // Dọn tàn dư của lần trước (cờ Hủy còn sót, hẹn giờ cũ, luồng mic cũ)
+  if (aiAutoStopTimer) { clearTimeout(aiAutoStopTimer); aiAutoStopTimer = null; }
+  if (aiAbort) { try { aiAbort.abort(); } catch (e) { /* bỏ qua */ } aiAbort = null; }
+  if (aiStream) { try { aiStream.getTracks().forEach((t) => t.stop()); } catch (e) { /* bỏ qua */ } aiStream = null; }
+  aiCancelled = false;
+  aiChunks = [];
 
   try {
     aiStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -2074,19 +2249,23 @@ async function startAiRecording() {
       confirmAiResult(out);
     } catch (e) {
       dlog('AI', `Lỗi: ${e.message}`);
+      const msg = aiFriendlyError(e);
       if (micBoxIsOpen()) {
-        micBoxAskConfirm({ title: 'AI gặp lỗi', warn: e.message, retry: () => startAiVoice() });
+        micBoxAskConfirm({ title: 'AI gặp lỗi', warn: msg, retry: () => aiRetryVoice() });
       } else {
-        showToast(`AI lỗi: ${e.message}`);
+        showToast(`AI lỗi: ${msg}`);
       }
     } finally {
+      aiAbort = null;
       aiBusy = false;
-      if (btn) btn.disabled = false;
+      if (btn) { btn.disabled = false; btn.style.background = ''; btn.style.color = ''; }
       refreshAiButton();
     }
   };
 
+  const thisRec = aiRecorder;
   aiRecorder.start();
+  aiStartedAt = Date.now();
   micBoxOpen('ai');
   micLevelStart(aiStream);
   if (btn) {
@@ -2094,12 +2273,48 @@ async function startAiRecording() {
     btn.style.background = '#dc2626';
     btn.style.color = '#fff';
   }
-  // Tự dừng sau 20 giây phòng khi quên bấm
-  setTimeout(() => { if (aiRecorder) stopAiRecording(); }, 20000);
+  // Tự dừng sau 20 giây phòng khi quên bấm.
+  // Chỉ dừng ĐÚNG lần ghi này, không giết lần ghi sau (lỗi cũ của bản v12).
+  aiAutoStopTimer = setTimeout(() => {
+    aiAutoStopTimer = null;
+    if (aiRecorder && aiRecorder === thisRec) {
+      dlog('AI', 'Quá 20 giây, tự dừng ghi âm');
+      stopAiRecording();
+    }
+  }, 20000);
+}
+
+/** Bấm Nói lại: dọn sạch rồi mới ghi, tránh chồng lần ghi cũ lên lần mới. */
+async function aiRetryVoice() {
+  aiHardReset('bấm Nói lại');
+  await new Promise((r) => setTimeout(r, 250));
+  await startAiVoice();
+}
+
+/** Đổi lỗi kỹ thuật thành câu người dùng hiểu được. */
+function aiFriendlyError(e) {
+  const m = String((e && e.message) || e || '');
+  if (/aborted|AbortError|Quá hạn/i.test(m)) return 'AI trả lời quá lâu (mạng yếu). Hãy thử lại hoặc gõ tay.';
+  if (/\b401\b/.test(m)) return 'Mật khẩu chung hoặc khóa API sai. Giữ lâu nút AI để sửa lại.';
+  if (/\b403\b/.test(m)) return 'Khóa API bị từ chối (hết hạn hoặc không có quyền).';
+  if (/\b404\b/.test(m)) return 'Không tìm thấy model. Giữ lâu nút AI, đổi ô Model.';
+  if (/\b429\b/.test(m)) return 'Gọi quá nhiều, hãy chờ vài giây rồi thử lại.';
+  if (/quá ngắn/i.test(m)) return 'Đoạn ghi âm quá ngắn, hãy nói dài hơn 1 giây.';
+  if (/Failed to fetch|NetworkError/i.test(m)) return 'Không gọi được máy chủ AI (mất mạng hoặc cổng chặn).';
+  return m;
 }
 
 async function startAiVoice() {
-  if (aiBusy) return;
+  if (aiBusy) {
+    // Treo quá 60 giây thì cho phép bấm để thoát, không để nút kẹt mãi.
+    if (Date.now() - aiStartedAt > 60000) {
+      aiHardReset('kẹt quá lâu, tự thoát');
+      showToast('Đã thoát trạng thái kẹt, bấm lại để nói.');
+    } else {
+      showToast('AI đang xử lý, chờ một chút hoặc bấm Hủy.');
+    }
+    return;
+  }
   if (!navigator.onLine) return showToast('Mất mạng: nhận dạng bằng AI cần Internet.');
   if (!getAiKey()) return openAiSetup();
   const btn = document.getElementById('btnAiVoice');
@@ -2230,6 +2445,7 @@ document.getElementById('btnExportZip').addEventListener('click', async () => {
 
 document.getElementById('btnResetSession').addEventListener('click', async () => {
   if (!confirm('Xóa dữ liệu hiện tại để quay về mẫu Biểu 6 trống?')) return;
+  pushUndo('làm mới về mẫu trống', { photos: await dbGetAll('photos') });
   await dbClearPhotos();
   workbook = createDefaultWorkbook();
   activeSheetName = 'Bieu_6';
@@ -2237,6 +2453,15 @@ document.getElementById('btnResetSession').addEventListener('click', async () =>
   selectedRowIdx = null;
   await persistWorkbook();
   await renderApp();
+});
+
+/** Ctrl+Z / Cmd+Z: hoàn tác, trừ khi đang gõ trong ô bảng (ô có undo riêng của trình duyệt) */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || String(e.key).toLowerCase() !== 'z') return;
+  const t = e.target;
+  if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
+  e.preventDefault();
+  doUndo();
 });
 
 /** ============================================================================
@@ -2254,4 +2479,5 @@ document.getElementById('btnResetSession').addEventListener('click', async () =>
     activeSheetName = 'Bieu_6';
   }
   await renderApp();
+  refreshUndoButton();
 })();
